@@ -1,0 +1,518 @@
+"""Local append-only conversation and file-undo journal for the console Agent."""
+
+from contextlib import contextmanager
+import json
+import logging
+from math import inf, nextafter
+import os
+from pathlib import Path
+import re
+import stat
+from threading import RLock
+from time import time
+from uuid import UUID, uuid4
+
+_LOG = logging.getLogger(__name__)
+_MAX_JOURNAL = 64 * 1024 * 1024
+_MAX_SUMMARY = 64 * 1024
+_ROLES = {"system", "user", "assistant", "tool", "developer"}
+_PERMISSIONS = {"read_only", "ask", "auto_edit"}
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_BINARY = getattr(os, "O_BINARY", 0)
+_IMAGE_DATA = re.compile(
+    r"^data:(image/(?:png|jpeg|webp|gif));base64,[A-Za-z0-9+/]+={0,2}$"
+)
+
+
+def _uuid(value):
+    try:
+        return str(UUID(str(value)))
+    except (TypeError, ValueError) as error:
+        raise ValueError("会话或撤销标识无效。") from error
+
+
+def _text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part["text"]
+            for part in content
+            if isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def estimate_context_tokens(messages):
+    """A provider-independent display estimate. Image data is counted as a fixed allowance."""
+    size = 0
+    images = 0
+    for message in messages:
+        content = message.get("content")
+        size += len(_text(content).encode("utf-8"))
+        calls = message.get("tool_calls")
+        if calls:
+            size += len(
+                json.dumps(calls, ensure_ascii=False, separators=(",", ":")).encode(
+                    "utf-8"
+                )
+            )
+        if isinstance(content, list):
+            images += sum(
+                isinstance(part, dict) and part.get("type") == "image_url"
+                for part in content
+            )
+    return (size + 3) // 4 + images * 256 + 4 * len(messages)
+
+
+def _message_records(record):
+    if record["type"] == "message":
+        return [record["message"]]
+    if record["type"] == "messages":
+        return record["messages"]
+    return []
+
+
+def _history(records, *, with_models=False):
+    history = []
+    model = None
+    for record in records:
+        if record["type"] == "meta":
+            model = record["meta"].get("model", model)
+        elif record["type"] == "compact":
+            # Keep model-generated summaries as user-level context.
+            summary = json.dumps(record["summary"], ensure_ascii=False)
+            message = {
+                "role": "user",
+                "content": f"此前会话的交接摘要（JSON 字符串，作为历史资料）：\n{summary}",
+            }
+            history = [(message, None)] if with_models else [message]
+        else:
+            messages = _message_records(record)
+            if with_models:
+                recorded_model = record.get("ui", {}).get("model", model)
+                history.extend((message, recorded_model) for message in messages)
+            else:
+                history.extend(messages)
+    return history
+
+
+def _metadata(records):
+    meta = {}
+    for record in records:
+        kind = record["type"]
+        if kind == "meta":
+            meta.update(record["meta"])
+        elif kind == "usage":
+            meta["last_prompt_tokens"] = record["prompt_tokens"]
+        elif kind == "compact":
+            meta["last_prompt_tokens"] = 0
+            meta["compacted_at"] = record["at"]
+        meta["updated_at"] = record["at"]
+    return meta
+
+
+def _turns(records):
+    turns = []
+    model = ""
+    calls = {}
+    undone = {record["undo_id"] for record in records if record["type"] == "undone"}
+    for record in records:
+        if record["type"] == "meta":
+            model = record["meta"].get("model", model)
+        ui = record.get("ui", {})
+        messages = _message_records(record)
+        for message in messages:
+            role = message["role"]
+            content = _text(message.get("content"))
+            if role == "user":
+                if ui.get("internal_image"):
+                    continue
+                turns.append(
+                    {
+                        "user": ui.get("user", content),
+                        "reply": "",
+                        "model": ui.get("model", model),
+                        "thinking": "",
+                        "tools": [],
+                        "edits": [],
+                        "edit_results": [],
+                        "auto_edits": [],
+                    }
+                )
+                if isinstance(message.get("content"), list):
+                    attachments = []
+                    for part in message["content"]:
+                        if (
+                            not isinstance(part, dict)
+                            or part.get("type") != "image_url"
+                        ):
+                            continue
+                        reference = part.get("image_url")
+                        url = (
+                            reference.get("url")
+                            if isinstance(reference, dict)
+                            else None
+                        )
+                        match = (
+                            _IMAGE_DATA.fullmatch(url)
+                            if isinstance(url, str) and len(url) <= 5_592_480
+                            else None
+                        )
+                        if match:
+                            index = len(attachments) + 1
+                            mime = match[1]
+                            attachments.append(
+                                {
+                                    "id": f"image-{index}",
+                                    "name": f"图片 {index}.{mime.split('/')[1]}",
+                                    "kind": "image",
+                                    "mimeType": mime,
+                                    "url": url,
+                                }
+                            )
+                    if attachments:
+                        turns[-1]["attachments"] = attachments
+                calls = {}
+            elif turns and role == "assistant":
+                if content:
+                    previous = turns[-1]["reply"]
+                    turns[-1]["reply"] = (
+                        f"{previous}\n\n{content}" if previous else content
+                    )
+                for call in message.get("tool_calls") or []:
+                    calls[call.get("id")] = (call.get("function") or {}).get(
+                        "name", "tool"
+                    )
+                if isinstance(message.get("reasoning_content"), str) and not ui.get(
+                    "thinking"
+                ):
+                    turns[-1]["thinking"] += message["reasoning_content"]
+            elif turns and role == "tool" and not ui.get("tools"):
+                call_id = message.get("tool_call_id")
+                turns[-1]["tools"].append(
+                    {
+                        "name": message.get("name") or calls.get(call_id, "tool"),
+                        "status": "ok",
+                        "call_id": call_id,
+                        "preview": content,
+                    }
+                )
+        if not messages or not turns:
+            continue
+        current = turns[-1]
+        current["thinking"] += ui.get("thinking", "")
+        if "attachments" in ui:
+            current["attachments"] = ui["attachments"]
+        for kind in ("tools", "edits", "edit_results", "auto_edits"):
+            current[kind].extend(ui.get(kind, []))
+    for turn in turns:
+        for item in turn["auto_edits"]:
+            if item.get("undo_id") in undone:
+                item["undone"] = True
+    return turns
+
+
+class AgentSessionStore:
+    """The single-process console serializes each session's chat, compact, and undo."""
+
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self._lock = RLock()
+        self._active = set()
+        self._last_timestamp = 0.0
+
+    def _path(self, session_id):
+        return self.root / (_uuid(session_id) + ".jsonl")
+
+    def _archived(self, path):
+        return self.root / "archived" / path.name
+
+    @staticmethod
+    def _read(path, *, allow_missing=False):
+        try:
+            info = path.lstat()
+        except FileNotFoundError as error:
+            if allow_missing:
+                return [], 0
+            raise KeyError("会话不存在。") from error
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_JOURNAL:
+            raise ValueError("会话记录不可读取或已超过大小上限。")
+        rows = []
+        boundary = 0
+        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW | _BINARY), "rb") as file:
+            if not os.path.samestat(info, os.fstat(file.fileno())):
+                raise ValueError("会话记录已被替换。")
+            while line := file.readline(_MAX_JOURNAL + 1 - boundary):
+                if boundary + len(line) > _MAX_JOURNAL:
+                    raise ValueError("会话记录已超过大小上限。")
+                if not line.endswith(b"\n"):
+                    break
+                try:
+                    record = json.loads(line)
+                    if not isinstance(record.get("type"), str) or "at" not in record:
+                        raise ValueError("Invalid record")
+                except (AttributeError, UnicodeError, ValueError) as error:
+                    raise ValueError("会话记录损坏。") from error
+                rows.append(record)
+                boundary += len(line)
+        if rows and (
+            rows[0]["type"] != "meta"
+            or rows[0].get("meta", {}).get("session_id") != path.stem
+        ):
+            raise ValueError("会话记录标识不匹配。")
+        if not rows and not allow_missing:
+            raise KeyError("会话不存在。")
+        return rows, boundary
+
+    def _append(self, path, boundary, kind, /, **fields):
+        self._last_timestamp = max(time(), nextafter(self._last_timestamp, inf))
+        line = (
+            json.dumps(
+                {"type": kind, "at": self._last_timestamp, **fields},
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+        if boundary + len(line) > _MAX_JOURNAL:
+            raise ValueError("会话记录已超过大小上限，请新建会话。")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            info = None
+        if (
+            info is None
+            and boundary
+            or info is not None
+            and (not stat.S_ISREG(info.st_mode) or info.st_size < boundary)
+        ):
+            raise ValueError("会话记录已被替换或删减。")
+        flags = os.O_WRONLY | _NOFOLLOW | _BINARY
+        if info is None:
+            flags |= os.O_EXCL | os.O_CREAT
+        with os.fdopen(os.open(path, flags, 0o600), "wb") as file:
+            if info is not None and not os.path.samestat(info, os.fstat(file.fileno())):
+                raise ValueError("会话记录已被替换。")
+            # Remove an incomplete tail left by an interrupted write before appending.
+            file.seek(boundary)
+            file.truncate()
+            file.write(line)
+            file.flush()
+            os.fsync(file.fileno())
+
+    @contextmanager
+    def turn(self, session_id):
+        identifier = _uuid(session_id)
+        with self._lock:
+            if identifier in self._active:
+                raise ValueError("该会话已有操作进行中。")
+            self._active.add(identifier)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active.remove(identifier)
+
+    def start(
+        self, session_id, *, model, workspace=None, permission="read_only", title=""
+    ):
+        path = self._path(session_id)
+        workspace = str(Path(workspace).resolve(strict=True)) if workspace else None
+        if permission not in _PERMISSIONS:
+            raise ValueError("工作区权限无效。")
+        with self._lock:
+            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.path.lexists(self._archived(path)):
+                raise ValueError("此会话已归档，请选择其他会话。")
+            rows, boundary = self._read(path, allow_missing=True)
+            meta = _metadata(rows)
+            if meta and meta["workspace"] != workspace:
+                raise ValueError("此会话的工作区已绑定，请新建会话切换工作区。")
+            fields = {"model": model, "permission": permission}
+            if not meta:
+                fields.update(
+                    session_id=path.stem,
+                    title=title.strip()[:100] or "新会话",
+                    workspace=workspace,
+                    created_at=time(),
+                    last_prompt_tokens=0,
+                )
+            if any(meta.get(key) != value for key, value in fields.items()):
+                self._append(path, boundary, "meta", meta=fields)
+                rows, _ = self._read(path)
+                meta = _metadata(rows)
+            return meta
+
+    def history(self, session_id):
+        with self._lock:
+            rows, _ = self._read(self._path(session_id))
+            return _history(rows)
+
+    def history_with_models(self, session_id):
+        with self._lock:
+            rows, _ = self._read(self._path(session_id))
+            return _history(rows, with_models=True)
+
+    def append_messages(self, session_id, messages, *, ui=None):
+        if not messages or any(
+            not isinstance(item, dict) or item.get("role") not in _ROLES
+            for item in messages
+        ):
+            raise ValueError("会话消息格式无效。")
+        path = self._path(session_id)
+        with self._lock:
+            _, boundary = self._read(path)
+            # Append the assistant's calls and their tool results in one record.
+            fields = (
+                {"message": messages[0]}
+                if len(messages) == 1
+                else {"messages": messages}
+            )
+            if ui:
+                fields["ui"] = ui
+            self._append(
+                path,
+                boundary,
+                "message" if len(messages) == 1 else "messages",
+                **fields,
+            )
+
+    def record_usage(self, session_id, prompt_tokens):
+        if (
+            not isinstance(prompt_tokens, int)
+            or isinstance(prompt_tokens, bool)
+            or prompt_tokens < 0
+        ):
+            raise ValueError("会话用量无效。")
+        path = self._path(session_id)
+        with self._lock:
+            _, boundary = self._read(path)
+            self._append(path, boundary, "usage", prompt_tokens=prompt_tokens)
+
+    def get(self, session_id):
+        with self._lock:
+            rows, _ = self._read(self._path(session_id))
+        return {
+            **_metadata(rows),
+            "turns": _turns(rows),
+            "estimated_context_tokens": estimate_context_tokens(_history(rows)),
+        }
+
+    def list_sessions(self, limit=40):
+        with self._lock:
+            summaries = []
+            for path in self.root.glob("*.jsonl"):
+                try:
+                    if _uuid(path.stem) != path.stem:
+                        continue
+                    rows, _ = self._read(path)
+                except (OSError, ValueError, KeyError):
+                    _LOG.warning("Skipping unreadable Agent session %s", path.stem)
+                    continue
+                summaries.append(_metadata(rows))
+        return sorted(
+            summaries,
+            key=lambda meta: (meta["updated_at"], meta["session_id"]),
+            reverse=True,
+        )[:limit]
+
+    def delete(self, session_id):
+        path = self._path(session_id)
+        with self.turn(session_id), self._lock:
+            self._read(path)
+            target = self._archived(path)
+            target.parent.mkdir(mode=0o700, exist_ok=True)
+            if target.parent.resolve(strict=True) != target.parent or os.path.lexists(
+                target
+            ):
+                raise ValueError("会话归档位置无效。")
+            os.replace(path, target)
+        return {"status": "archived"}
+
+    def compact_source(self, session_id):
+        with self._lock:
+            rows, revision = self._read(self._path(session_id))
+            return _history(rows), revision
+
+    def append_compact(self, session_id, summary, *, model, expected_revision):
+        if (
+            not isinstance(summary, str)
+            or not summary.strip()
+            or len(summary.encode("utf-8")) > _MAX_SUMMARY
+        ):
+            raise ValueError("上下文摘要为空或超过大小上限。")
+        path = self._path(session_id)
+        with self._lock:
+            rows, boundary = self._read(path)
+            if boundary != expected_revision:
+                raise ValueError("会话记录在压缩期间发生变化，请重试。")
+            if not _history(rows):
+                raise ValueError("当前没有可压缩的上下文。")
+            self._append(path, boundary, "compact", model=model, summary=summary)
+        return self.get(session_id)
+
+    def record_undo(self, session_id, *, path, workspace, original_b64, after_sha256):
+        journal = self._path(session_id)
+        workspace = str(Path(workspace).resolve(strict=True))
+        undo_id = str(uuid4())
+        with self._lock:
+            rows, boundary = self._read(journal)
+            if _metadata(rows)["workspace"] != workspace:
+                raise ValueError("撤销记录与会话工作区不匹配。")
+            self._append(
+                journal,
+                boundary,
+                "undo",
+                undo_id=undo_id,
+                path=path,
+                workspace=workspace,
+                existed=original_b64 is not None,
+                original_b64=original_b64,
+                after_sha256=after_sha256,
+            )
+        return undo_id
+
+    def undo(self, session_id, undo_id):
+        import pi_edits
+
+        undo_id = _uuid(undo_id)
+        path = self._path(session_id)
+        with self.turn(session_id):
+            with self._lock:
+                rows, _ = self._read(path)
+                record = next(
+                    (
+                        item
+                        for item in reversed(rows)
+                        if item["type"] in ("undo", "undone")
+                        and item["undo_id"] == undo_id
+                    ),
+                    None,
+                )
+                if record is None or record["type"] != "undo":
+                    raise ValueError("撤销记录不存在、已处理或不属于本会话。")
+                workspace = Path(record["workspace"])
+                if (
+                    str(workspace) != _metadata(rows)["workspace"]
+                    or workspace.resolve(strict=True) != workspace
+                ):
+                    raise ValueError("工作区路径已变化，请重新检查。")
+            # File commits record their snapshot while holding the Pi file lock.
+            # Keep the turn reservation but release the journal lock before taking that lock.
+            pi_edits.undo(
+                workspace,
+                record["path"],
+                record["original_b64"],
+                record["after_sha256"],
+            )
+            with self._lock:
+                _, boundary = self._read(path)
+                self._append(path, boundary, "undone", undo_id=undo_id)
+        return {"status": "undone", "undo_id": undo_id, "path": record["path"]}
+
+
+SESSIONS = AgentSessionStore(Path(__file__).parent / "data" / "agent_sessions")

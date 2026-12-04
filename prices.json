@@ -1,0 +1,359 @@
+{
+  "_note": "价格快照核对日期为 2026-12-03。单价按每百万 token，未标币种为 USD。Google 采用 Standard 估价，DeepSeek 和硅基流动的 DeepSeek 条目采用常规高峰价。AMD 点数与现金价格分开核对，NVIDIA 零价用于免费开发端点。维护说明见 MODEL_SOURCES.md。",
+  "_cache_discount": 0.9,
+  "_fx": {
+    "CNY": 7.1
+  },
+  "gemini-4-carbon": {
+    "in": 4.0,
+    "out": 20.0,
+    "cached_in": 0.2,
+    "_note": "Vertex AI Global Standard 按量付费标准价，美元/百万 token。估算不含赠金或折扣，实际扣费以 Google Cloud 账单为准。"
+  },
+  "gemini-4-argon": {
+    "in": 4.0,
+    "out": 20.0,
+    "cached_in": 0.2,
+    "_note": "2026-12-03 核对 Vertex AI Global Standard。AI Studio 的 Argon 退役公告不适用于本条。"
+  },
+  "gemini-4-neon": {
+    "in": 3.0,
+    "out": 15.0,
+    "cached_in": 0.15,
+    "_note": "2026-11-27 核对 Vertex AI Global Standard 定价：输入 $3 / 输出 $15 / 缓存命中 $0.15 / 百万 token。"
+  },
+  "gemini-4-hydrogen": {
+    "in": 1.5,
+    "out": 7.5,
+    "cached_in": 0.075,
+    "_note": "2026-11-27 核对 Vertex AI Global Standard 定价：输入 $1.50 / 输出 $7.50 / 缓存命中 $0.075 / 百万 token。"
+  },
+  "aistudio/gemini-4-carbon": {
+    "in": 4.0,
+    "out": 20.0,
+    "cached_in": 0.2,
+    "_note": "Gemini Developer API Standard 付费档，自 2026-12-01。"
+  },
+  "aistudio/gemini-4-argon": {
+    "in": 4.0,
+    "out": 20.0,
+    "cached_in": 0.2,
+    "_note": "保留历史估价。AI Studio 2026-12-15 起将该请求路由到 Carbon 并按 Carbon 计价。Vertex 同名模型独立。"
+  },
+  "aistudio/gemini-4-neon": {
+    "in": 3.0,
+    "out": 15.0,
+    "cached_in": 0.15,
+    "_note": "Gemini Developer API Standard 付费档。"
+  },
+  "aistudio/gemini-4-hydrogen": {
+    "in": 1.5,
+    "out": 7.5,
+    "cached_in": 0.075,
+    "_note": "按 Gemini Developer API Standard 付费档估算；免费额度不抵扣。"
+  },
+  "aistudio/gemini-3.8-flash": {
+    "in": 0.75,
+    "out": 3.75,
+    "cached_in": 0.075,
+    "_note": "Gemini Developer API Standard 付费档，至 2026-12-31；2027-01-01 起输入/输出/缓存命中调整为 1.50/7.50/0.15。"
+  },
+  "aistudio/gemini-3.5-flash-lite": {
+    "in": 0.3,
+    "out": 2.5,
+    "cached_in": 0.03,
+    "_note": "Gemini Developer API Standard 付费档。"
+  },
+  "aistudio/gemini-3.1-flash-lite": {
+    "in": 0.25,
+    "out": 1.5,
+    "cached_in": 0.025,
+    "_note": "Gemini Developer API Standard 付费档，文本/图片/视频输入。"
+  },
+  "aistudio/gemini-3.1-pro-preview": {
+    "in": 2.0,
+    "out": 12.0,
+    "cached_in": 0.2,
+    "_note": "文本短上下文档，输入超过 200K 时官方为 4 / 18 / 0.40，代理按单档估算。"
+  },
+  "gemini-3.8-flash": {
+    "in": 0.75,
+    "out": 3.75,
+    "cached_in": 0.075
+  },
+  "gemini-3.7-flash": {
+    "in": 0.75,
+    "out": 3.75,
+    "cached_in": 0.075,
+    "_note": "Vertex Global Standard。截至 2026-12-31 的推广价，2027-01-01 起为 1.50 / 7.50 / 0.15。"
+  },
+  "gemini-3.6-flash": {
+    "in": 0.75,
+    "out": 3.75,
+    "cached_in": 0.075,
+    "_note": "Vertex Global Standard。截至 2026-12-31 的推广价，2027-01-01 起为 1.50 / 7.50 / 0.15。"
+  },
+  "gemini-3.5-flash": {
+    "in": 1.5,
+    "out": 9.0,
+    "cached_in": 0.15
+  },
+  "gemini-3.5-flash-lite": {
+    "in": 0.3,
+    "out": 2.5,
+    "cached_in": 0.03
+  },
+  "gemini-3.1-pro-preview": {
+    "in": 2.0,
+    "out": 12.0,
+    "cached_in": 0.2,
+    "_note": "文本短上下文档，输入超过 200K 时官方为 4 / 18 / 0.40，代理按单档估算。"
+  },
+  "gemini-3.1-flash-lite": {
+    "in": 0.25,
+    "out": 1.5,
+    "cached_in": 0.025
+  },
+  "gemini-2.5-pro": {
+    "in": 1.25,
+    "out": 10.0
+  },
+  "gemini-2.5-flash": {
+    "in": 0.3,
+    "out": 2.5
+  },
+  "gemini-2.5-flash-lite": {
+    "in": 0.1,
+    "out": 0.4
+  },
+  "vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas": {
+    "in": 0.3,
+    "out": 1.2,
+    "cached_in": 0.03,
+    "_note": "2026-11-12 核对 https://cloud.google.com/model-garden/partner-models/pricing?hl=en ：Vertex DeepSeek-V4.1-Flash，美元/百万token，不预扣账户赠金。别名统一归一到此模型记账。"
+  },
+  "deepseek/deepseek-flash": {
+    "in": 0.3,
+    "out": 1.2,
+    "cached_in": 0.006
+  },
+  "deepseek/deepseek-v4-pro": {
+    "in": 1.32,
+    "out": 3.96,
+    "cached_in": 0.044
+  },
+  "deepseek/deepseek-chat": {
+    "in": 0.3,
+    "out": 1.2,
+    "cached_in": 0.006
+  },
+  "deepseek/deepseek-reasoner": {
+    "in": 1.32,
+    "out": 3.96,
+    "cached_in": 0.044
+  },
+  "glm/glm-4.5-air": {
+    "in": 1.2,
+    "out": 8,
+    "cached_in": 0.24,
+    "currency": "CNY",
+    "_note": "按官方长输入档做保守估价，短请求可能适用较低价格。"
+  },
+  "glm/glm-4.7": {
+    "in": 4,
+    "out": 16,
+    "cached_in": 0.8,
+    "currency": "CNY",
+    "_note": "按官方长输入档做保守估价，短请求可能适用较低价格。"
+  },
+  "glm/glm-5": {
+    "in": 6,
+    "out": 22,
+    "cached_in": 1.5,
+    "currency": "CNY",
+    "_note": "按官方长输入档做保守估价，短请求可能适用较低价格。"
+  },
+  "glm/glm-5-turbo": {
+    "in": 7,
+    "out": 26,
+    "cached_in": 1.8,
+    "currency": "CNY",
+    "_note": "按官方长输入档做保守估价，短请求可能适用较低价格。"
+  },
+  "glm/glm-4.7-flash": {
+    "in": 0,
+    "out": 0,
+    "currency": "CNY"
+  },
+  "siliconflow/deepseek-ai/DeepSeek-V4.1-Flash": {
+    "in": 2,
+    "out": 8,
+    "cached_in": 0.04,
+    "currency": "CNY"
+  },
+  "siliconflow/zai-org/GLM-5.3-Flash": {
+    "in": 0.8,
+    "out": 2.8,
+    "cached_in": 0.23,
+    "currency": "CNY"
+  },
+  "siliconflow/zai-org/GLM-5.3": {
+    "in": 8,
+    "out": 28,
+    "cached_in": 2,
+    "currency": "CNY"
+  },
+  "siliconflow/meituan-longcat/LongCat-2.0": {
+    "in": 5,
+    "out": 20,
+    "cached_in": 0.1,
+    "currency": "CNY"
+  },
+  "groq/openai/gpt-oss-20b": {
+    "in": 0.17,
+    "out": 0.36,
+    "cached_in": 0.085,
+    "_note": "按 Groq Production Models 费率及官方缓存命中五折估算。旧模型卡仍显示较低的历史报价。"
+  },
+  "groq/openai/gpt-oss-120b": {
+    "in": 0.33,
+    "out": 0.71,
+    "cached_in": 0.165,
+    "_note": "Groq 官方生产费率和缓存五折。代理估价按付费费率，免费档实际扣费以账号为准。"
+  },
+  "groq/qwen/qwen3.8-27b": {
+    "in": 0.8,
+    "out": 4.0,
+    "_note": "Groq 官方预览费率，免费档实际扣费以账号为准。"
+  },
+  "nvidia/minimaxai/minimax-m3.1-flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费开发端点估价，不含伙伴服务及自部署费用。"
+  },
+  "nvidia/deepseek-ai/deepseek-v4.1-flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "用于估算已退役的 NVIDIA 免费开发端点的既有用量。"
+  },
+  "amd/DeepSeek-V4-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/DeepSeek-V4.1-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "ollama/qwen2.5:7b": {
+    "in": 0.0,
+    "out": 0.0
+  },
+  "ollama/qwen2.5:7b-fast": {
+    "in": 0.0,
+    "out": 0.0
+  },
+  "ollama/qwen2.5vl:3b": {
+    "in": 0.0,
+    "out": 0.0
+  },
+  "aistudio/gemini-3-flash-preview": {
+    "in": 0.5,
+    "out": 3.0,
+    "cached_in": 0.05,
+    "_note": "Gemini Developer API Standard 文本价格，音频输入和缓存另计。"
+  },
+  "glm/glm-5.4": {
+    "in": 8,
+    "out": 28,
+    "cached_in": 2,
+    "currency": "CNY"
+  },
+  "glm/glm-5.3": {
+    "in": 8,
+    "out": 28,
+    "cached_in": 2,
+    "currency": "CNY"
+  },
+  "glm/glm-5.3-flash": {
+    "in": 0.8,
+    "out": 2.8,
+    "cached_in": 0.23,
+    "currency": "CNY"
+  },
+  "glm/glm-5.3-flashx": {
+    "in": 2,
+    "out": 7,
+    "cached_in": 0.57,
+    "currency": "CNY"
+  },
+  "nvidia/z-ai/glm-5.3-flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费开发端点估价，不含伙伴服务及自部署费用。"
+  },
+  "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费开发端点估价，不含伙伴服务及自部署费用。"
+  },
+  "nvidia/moonshotai/kimi-k3.1-pro": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费开发端点估价，不含伙伴服务及自部署费用。"
+  },
+  "nvidia/mistralai/mistral-large-4-1t-a52b": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "NVIDIA NIM 免费开发端点估价，不含伙伴服务及自部署费用。"
+  },
+  "amd/Qwen3.8-Flash-Next": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/Qwen3.8-27B": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/GLM-5.3-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/MiMo-V2.6-Flash": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/Gemma-4-31B-IT": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "amd/MiniCPM5-2B": {
+    "in": 0.0,
+    "out": 0.0,
+    "_note": "AMD 中国区 Token Factory 免费试用。目录非零 pricing 是每日额度点数，不是货币。"
+  },
+  "openai/gpt-6-luna": {
+    "in": 0.1,
+    "out": 0.5,
+    "cached_in": 0.01,
+    "_note": "Standard 短上下文基准，不含缓存写入或超过 272K 的长上下文加价。"
+  },
+  "openai/gpt-5-nano": {
+    "in": 0.05,
+    "out": 0.4,
+    "cached_in": 0.005,
+    "_note": "用于估算 GPT-5 nano 的既有用量。"
+  },
+  "openrouter/deepseek/deepseek-v4.1-flash-1017": {
+    "in": 0.02,
+    "out": 0.2,
+    "cached_in": 0.001,
+    "_note": "2026-12-03 OpenRouter /api/v1/models 快照。估价随路由和提供方报价变化，按账单核对。"
+  }
+}

@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>模型与服务 · Prism</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.55 system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 290px; color: #e6edf7; background: #0e1422; }
+    main { max-width: 950px; margin: auto; padding: 32px 20px 52px; }
+    h1, h2, p { margin: 0; }
+    h1 { margin: 12px 0 24px; font-size: 29px; }
+    h2 { font-size: 17px; }
+    a { color: #a5b7ff; }
+    .panel { border: 1px solid #2a354d; border-radius: 12px; background: #171f31; margin-top: 16px; padding: 18px; }
+    .row, .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .row { justify-content: space-between; }
+    .help, .meta { color: #a6b3ca; font-size: 13px; }
+    .help { margin: 8px 0 12px; }
+    button { border: 1px solid #405271; border-radius: 7px; background: #263451; color: inherit; font: inherit; padding: 6px 12px; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: default; }
+    button.danger { background: #512831; border-color: #91515b; }
+    input, select, textarea { width: 100%; border: 1px solid #405271; border-radius: 6px; color: inherit; background: #101827; font: inherit; padding: 6px 8px; }
+    textarea { resize: vertical; }
+    .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(200px, 100%), 1fr)); gap: 10px; margin: 12px 0; }
+    .field { display: grid; gap: 4px; font-size: 13px; }
+    .model-editor { margin-top: 9px; }
+    .pill { border-radius: 12px; padding: 1px 9px; background: #2b3851; font-size: 12px; }
+    li { margin: 2px 0; overflow-wrap: anywhere; }
+    ul { margin: 7px 0 0; padding-left: 22px; }
+    summary { cursor: pointer; }
+    .channel { padding: 12px 0; border-bottom: 1px solid #2a354d; }
+    .channel:last-child { border-bottom: 0; padding-bottom: 0; }
+    #message { color: #d2ddff; margin-top: 12px; }
+    #message:empty { display: none; }
+    dialog { width: min(460px, calc(100% - 36px)); color: inherit; background: #171f31; border: 1px solid #405271; border-radius: 12px; padding: 20px; }
+    dialog::backdrop { background: #0009; }
+  </style>
+</head>
+<body>
+<main>
+  <a href="/dashboard">← 返回用量看板</a>
+  <h1>模型与服务</h1>
+
+  <section class="panel" aria-labelledby="colab-title">
+    <div class="row">
+      <h2 id="colab-title">Colab 生图</h2>
+      <span class="pill" id="colab-health" role="status">正在检查本地转发…</span>
+    </div>
+    <p class="help">连通状态来自本地 8000 端口。转发不可达时，Colab 运行时仍可能在运行。</p>
+    <div class="controls">
+      <button type="button" id="check-health">检查连通</button>
+      <button type="button" class="danger" id="release" disabled>释放 Colab GPU</button>
+      <span class="meta" id="release-help"></span>
+    </div>
+  </section>
+
+  <section class="panel" aria-labelledby="provider-title">
+    <div class="row">
+      <h2 id="provider-title">兼容通道</h2>
+      <button type="button" id="refresh">刷新配置</button>
+    </div>
+    <p class="help">暂停后会拒绝新请求，已转发的请求继续执行。通道开关不影响上游运行时。</p>
+    <div id="channels">正在读取通道…</div>
+    <p id="message" role="status" aria-live="polite"></p>
+  </section>
+
+  <section class="panel" aria-labelledby="price-title">
+    <h2 id="price-title">模型价格</h2>
+    <p class="help">按每百万 token 填写。保存后会按新价格重算用量统计和今日估算消费。</p>
+    <form id="price-form">
+      <div class="fields">
+        <label class="field">账本模型 ID <input name="model" list="price-models" maxlength="200" required></label>
+        <datalist id="price-models"></datalist>
+        <label class="field">报价币种 <select name="currency" required></select></label>
+        <label class="field">未缓存输入价 <input type="number" name="input" min="0" step="any" required></label>
+        <label class="field">输出价 <input type="number" name="output" min="0" step="any" required></label>
+        <label class="field">命中缓存输入价 <input type="number" name="cached_input" min="0" step="any" placeholder="留空使用默认折扣"></label>
+      </div>
+      <div class="controls"><button disabled>保存价格</button><span class="meta" id="price-message" role="status"></span></div>
+    </form>
+  </section>
+
+  <section class="panel" aria-labelledby="budget-title">
+    <h2 id="budget-title">全局用量限额</h2>
+    <p class="help">限制填 0 表示关闭对应阈值。拦截模式下，每日软限额拦截新会话，频率上限和硬熔断也会拦截进行中的会话。</p>
+    <form id="budget-form">
+      <div class="fields">
+        <label class="field">限额模式 <select name="mode"><option value="warn">仅预警</option><option value="block">拦截超限</option></select></label>
+        <label class="field">每分钟请求数 <input name="rpm" type="number" min="0" step="1" required></label>
+        <label class="field">每日请求数 <input name="daily_req" type="number" min="0" step="1" required></label>
+        <label class="field">每日总 token <input name="daily_tokens" type="number" min="0" step="1" required></label>
+        <label class="field">每日未缓存输入 token <input name="daily_uncached" type="number" min="0" step="1" required></label>
+        <label class="field">每日估算消费（USD） <input name="daily_cost" type="number" min="0" step="any" required></label>
+        <label class="field">总 token / 消费硬熔断倍率 <input name="hard_mult" type="number" min="0" step="any" required></label>
+      </div>
+      <div class="controls"><button disabled>保存限额</button><span class="meta" id="budget-message" role="status"></span></div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <details>
+      <summary id="native-summary">Vertex 原生模型</summary>
+      <ul id="native-models"></ul>
+    </details>
+  </section>
+
+  <dialog id="confirm-stop" aria-labelledby="stop-title">
+    <h2 id="stop-title">释放 Colab GPU？</h2>
+    <p class="help">此操作会销毁 qwen-img 运行时，并中断正在排队或生成的任务。</p>
+    <form method="dialog" class="controls">
+      <button value="cancel" autofocus>取消</button>
+      <button value="stop" class="danger">确认释放</button>
+    </form>
+  </dialog>
+</main>
+<script>
+  const $ = id => document.getElementById(id);
+  const releaseDialog = $('confirm-stop');
+  let canRelease = false;
+  let releasing = false;
+  let loadingSettings = false;
+  let changingSwitch = false;
+  let healthVersion = 0;
+  let inventoryModelIds = [];
+  let priceData = { prices: {}, used_models: [], currencies: [] };
+
+  const priceForm = $('price-form');
+  const budgetForm = $('budget-form');
+
+  async function api(path, options) {
+    const response = await fetch(path, { cache: 'no-store', ...options });
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error?.message || '请求失败');
+    return data;
+  }
+
+  function renderList(list, models) {
+    const items = models.map(model => {
+      const item = document.createElement('li');
+      item.textContent = model;
+      return item;
+    });
+    list.replaceChildren(...items);
+  }
+
+  function put(path, payload) {
+    return api(path, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+  }
+
+  function renderPriceOptions() {
+    const ids = [...new Set([...inventoryModelIds, ...priceData.used_models, ...Object.keys(priceData.prices)])].sort();
+    $('price-models').replaceChildren(...ids.map(id => new Option(id, id)));
+  }
+
+  function fillPrice() {
+    const fields = priceForm.elements;
+    const price = Object.hasOwn(priceData.prices, fields.model.value)
+      ? priceData.prices[fields.model.value] : {};
+    fields.currency.value = price.currency || 'USD';
+    fields.input.value = price.input ?? '';
+    fields.output.value = price.output ?? '';
+    fields.cached_input.value = price.cached_input ?? '';
+  }
+
+  async function loadBudget() {
+    try {
+      const settings = await api('/local/budget-settings');
+      for (const [name, value] of Object.entries(settings)) budgetForm.elements[name].value = value;
+      budgetForm.querySelector('button').disabled = false;
+    } catch (error) {
+      $('budget-message').textContent = error.message;
+    }
+  }
+
+  async function loadPrices() {
+    try {
+      priceData = await api('/local/model-prices');
+      priceForm.elements.currency.replaceChildren(...priceData.currencies.map(value => new Option(value, value)));
+      renderPriceOptions();
+      fillPrice();
+      priceForm.querySelector('button').disabled = false;
+    } catch (error) {
+      $('price-message').textContent = error.message;
+    }
+  }
+
+  function saveForm(form, path, message, payload, afterSave) {
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = form.querySelector('button');
+      if (button.disabled) return;
+      button.disabled = true;
+      $(message).textContent = '正在保存…';
+      try {
+        await put(path, payload(new FormData(form)));
+        $(message).textContent = '已保存并生效';
+        if (afterSave) await afterSave();
+      } catch (error) {
+        $(message).textContent = error.message;
+      } finally {
+        button.disabled = false;
+      }
+    });
+  }
+
+  priceForm.elements.model.addEventListener('change', fillPrice);
+  saveForm(priceForm, '/local/model-prices', 'price-message', fields => ({
+    model: fields.get('model').trim(),
+    currency: fields.get('currency'),
+    input: Number(fields.get('input')),
+    output: Number(fields.get('output')),
+    cached_input: fields.get('cached_input') === '' ? null : Number(fields.get('cached_input'))
+  }), loadPrices);
+  saveForm(budgetForm, '/local/budget-settings', 'budget-message', fields => Object.fromEntries(
+    [...fields].map(([name, value]) => [name, name === 'mode' ? value : Number(value)])
+  ));
+
+  function providerRow(provider) {
+    const channel = document.createElement('article');
+    channel.className = 'channel';
+    const heading = document.createElement('div');
+    heading.className = 'row';
+    const label = document.createElement('strong');
+    const state = !provider.configured ? '未配置' : provider.enabled ? '已启用' : '已暂停';
+    label.textContent = `${provider.name} · ${provider.kind === 'image' ? '生图' : '聊天'} · ${state}`;
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.textContent = provider.enabled ? '暂停接单' : '恢复接单';
+    action.disabled = !provider.configured;
+    action.addEventListener('click', async () => {
+      if (changingSwitch || loadingSettings) return;
+      changingSwitch = true;
+      action.disabled = true;
+      try {
+        await put('/local/provider-settings/' + encodeURIComponent(provider.name), { enabled: !provider.enabled });
+        $('message').textContent = `${provider.name} 已${provider.enabled ? '暂停' : '恢复'}接单`;
+        await refresh();
+      } catch (error) {
+        $('message').textContent = error.message;
+      } finally {
+        changingSwitch = false;
+        action.disabled = false;
+      }
+    });
+    heading.append(label, action);
+    const models = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = provider.models.length ? `模型（${provider.models.length}）` : '无预设模型';
+    const list = document.createElement('ul');
+    renderList(list, provider.models);
+    const edit = document.createElement('form');
+    edit.className = 'model-editor';
+    const field = document.createElement('label');
+    field.className = 'field';
+    field.textContent = '上游模型 ID，每行一个。保存后更新模型发现和短名匹配。';
+    const editor = document.createElement('textarea');
+    editor.rows = 3;
+    editor.value = provider.upstream_models.join('\n');
+    field.append(editor);
+    const save = document.createElement('button');
+    save.textContent = '保存模型列表';
+    edit.append(field, save);
+    edit.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (changingSwitch || loadingSettings) return;
+      changingSwitch = true;
+      save.disabled = true;
+      try {
+        await put('/local/provider-settings/' + encodeURIComponent(provider.name) + '/models', {
+          models: editor.value.split(/\r?\n/).map(name => name.trim()).filter(Boolean)
+        });
+        $('message').textContent = provider.name + ' 模型列表已生效';
+        await refresh();
+      } catch (error) {
+        $('message').textContent = error.message;
+      } finally {
+        changingSwitch = false;
+        save.disabled = false;
+      }
+    });
+    models.append(summary, list, edit);
+    channel.append(heading, models);
+    return channel;
+  }
+
+  async function refresh() {
+    if (loadingSettings) return;
+    loadingSettings = true;
+    $('refresh').disabled = true;
+    try {
+      const data = await api('/local/provider-settings');
+      $('channels').replaceChildren(...data.providers.map(providerRow));
+      $('native-summary').textContent = `Vertex 原生模型（${data.native_models.length}）`;
+      renderList($('native-models'), data.native_models);
+      inventoryModelIds = [...data.native_models, ...data.providers.flatMap(provider => provider.models)];
+      renderPriceOptions();
+      canRelease = data.colab_stop_available;
+      if (!releasing) {
+        $('release-help').textContent = canRelease ? '' : '本机未找到 Windows 版 Colab CLI。';
+      }
+    } catch (error) {
+      $('channels').textContent = '无法读取通道配置';
+      $('message').textContent = error.message;
+      canRelease = false;
+    } finally {
+      loadingSettings = false;
+      $('refresh').disabled = false;
+      $('release').disabled = !canRelease || releasing;
+    }
+  }
+
+  async function checkHealth() {
+    const version = ++healthVersion;
+    const button = $('check-health');
+    button.disabled = true;
+    $('colab-health').textContent = '正在检查本地转发…';
+    try {
+      const { status } = await api('/local/colab-health');
+      if (version !== healthVersion) return;
+      $('colab-health').textContent = {
+        ok: '服务就绪', loading: '模型加载中', unreachable: '转发不可达', error: '健康接口异常'
+      }[status] || '状态未知';
+    } catch {
+      if (version === healthVersion) $('colab-health').textContent = '检查失败';
+    } finally {
+      if (version === healthVersion) button.disabled = false;
+    }
+  }
+
+  $('refresh').addEventListener('click', refresh);
+  $('check-health').addEventListener('click', checkHealth);
+  $('release').addEventListener('click', () => {
+    releaseDialog.returnValue = 'cancel';
+    releaseDialog.showModal();
+  });
+  releaseDialog.addEventListener('close', async () => {
+    if (releaseDialog.returnValue !== 'stop' || releasing) return;
+    releasing = true;
+    $('release').disabled = true;
+    $('release-help').textContent = '正在调用 Colab CLI 释放运行时…';
+    try {
+      await api('/local/colab-stop', { method: 'POST' });
+      $('release-help').textContent = 'CLI 已确认释放 qwen-img 运行时。';
+      await checkHealth();
+    } catch (error) {
+      $('release-help').textContent = error.message;
+    } finally {
+      releasing = false;
+      $('release').disabled = !canRelease;
+    }
+  });
+  refresh();
+  loadPrices();
+  loadBudget();
+  checkHealth();
+</script>
+</body>
+</html>

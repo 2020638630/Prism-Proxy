@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-contrast="normal">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#F2F1ED" />
+    <title>Prism（棱镜）</title>
+    <script>
+      (function () {
+        try {
+          var savedTheme = localStorage.getItem('prism.theme');
+          var theme = savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : 'light';
+          var savedContrast = localStorage.getItem('prism.contrast');
+          var contrast = savedContrast === 'high' || savedContrast === 'normal'
+            ? savedContrast
+            : (window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches ? 'high' : 'normal');
+          document.documentElement.setAttribute('data-theme', theme);
+          document.documentElement.setAttribute('data-contrast', contrast);
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', theme === 'dark' ? '#0B0F16' : '#F2F1ED');
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body><div id="root"></div><script type="module" src="/src/main.tsx"></script></body>
+</html>

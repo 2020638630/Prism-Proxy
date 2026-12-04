@@ -1,0 +1,7 @@
+{
+  "name": "prism",
+  "private": true,
+  "scripts": {
+    "build": "npm --prefix frontend run build"
+  }
+}

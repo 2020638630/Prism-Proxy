@@ -1,0 +1,38 @@
+# ===== 密钥与本地配置（绝不入库）=====
+.env
+.env.local
+*.key
+*.pem
+*service-account*.json
+*-sa.json
+application_default_credentials.json
+
+# ===== 运行产物 =====
+data/
+Temp/
+logs/
+*.log
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# ===== 虚拟环境（依赖与全局 Python 隔离）=====
+.venv/
+venv/
+
+# ===== IDE / 编辑器 =====
+.zcode/
+.vscode/
+.idea/
+
+# ===== 演示与测试产物 =====
+sandbox-demo/
+*.xlsx
+
+# ===== 本地文档与个人数据：只在本地，不提交 =====
+# docs/ 是本地工作文档目录（含账单价目表、设计稿），整目录不入库
+docs/
+*结算*.csv
+*价格表*.csv
+node_modules/
+web/dist/

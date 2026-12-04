@@ -1,0 +1,150 @@
+{
+  "_note": "通用 OpenAI 兼容通道。路由规则：优先看 model 里的 `provider/` 前缀；没有前缀则按本文件 models 列表匹配。api_key_env 填环境变量名，本地服务可留空。改完无需重启。",
+
+  "_routing_example": [
+    "ollama/qwen2.5:7b      → provider=ollama, 上游模型=qwen2.5:7b",
+    "glm-4.5-air            → 命中 glm 的 models 列表，直接用短名",
+    "relay/任意模型名        → 配置自定义通道地址后，模型名原样透传"
+  ],
+
+  "ollama": {
+    "base_url": "http://127.0.0.1:11434/v1",
+    "api_key_env": "",
+    "models": ["qwen2.5:7b", "qwen2.5:7b-fast", "qwen2.5vl:3b"],
+    "image_input_models": ["qwen2.5vl:3b"]
+  },
+
+  "colab-image": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "api_key_env": "COLAB_IMAGE_API_KEY",
+    "models": ["qwen-image-2.1"],
+    "image_generation": true,
+    "_note": "Google Colab L4 远端 Qwen-Image-2.1 生图服务（经本地 SSH 端口转发）"
+  },
+
+  "vertex-maas": {
+    "base_url": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
+    "project_env": "GOOGLE_CLOUD_PROJECT",
+    "api_key_env": "GEMINI_API_KEY",
+    "api_key_header": "x-goog-api-key",
+    "models": ["deepseek-ai/deepseek-v4.1-flash-maas"],
+    "_note": "Vertex Global MaaS 由 Google Cloud 计费。请配置项目和具备该模型访问权限的 Vertex API Key。"
+  },
+
+  "deepseek": {
+    "base_url": "https://api.deepseek.com/v1",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "models": ["deepseek-flash", "deepseek-v4-pro"],
+    "_note": "DeepSeek 官方 API。使用 DeepSeek 平台签发的 API Key，模型可用性以账号目录为准。"
+  },
+
+  "glm": {
+    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "api_key_env": "GLM_API_KEY",
+    "models": [
+      "glm-5.3-flash",
+      "glm-5.3-flashx",
+      "glm-5.4",
+      "glm-5.3",
+      "glm-4.5-air",
+      "glm-4.5",
+      "glm-4.6",
+      "glm-4.7",
+      "glm-5",
+      "glm-5-turbo"
+    ],
+    "_note": "智谱开放平台。公开价目表与账号可调用的模型目录可能有所不同。"
+  },
+
+  "aistudio": {
+    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "api_key_env": "GOOGLE_AI_STUDIO_KEY",
+    "models": [
+      "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview",
+      "gemini-3.1-pro-preview"
+    ],
+    "native_chat_models": [
+      "gemini-4-carbon",
+      "gemini-4-neon",
+      "gemini-4-hydrogen",
+      "gemini-3.8-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite",
+      "gemini-3-flash-preview",
+      "gemini-3.1-pro-preview"
+    ],
+    "_note": "Google Gemini Developer API，使用 aistudio/ 前缀。2026-12-03 已核对 models.list。Argon 将于 12-15 自动转 Carbon，-latest 别名可能换底层模型，均从默认目录移除。"
+  },
+
+  "siliconflow": {
+    "base_url": "https://api.siliconflow.cn/v1",
+    "api_key_env": "SILICONFLOW_API_KEY",
+    "models": [
+      "deepseek-ai/DeepSeek-V4.1-Flash",
+      "zai-org/GLM-5.3-Flash",
+      "zai-org/GLM-5.3",
+      "meituan-longcat/LongCat-2.0"
+    ]
+  },
+
+  "groq": {
+    "base_url": "https://api.groq.com/openai/v1",
+    "api_key_env": "GROQ_API_KEY",
+    "models": ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b"],
+    "_note": "官方 Free Plan 覆盖这三个聊天模型，Qwen 属于预览。额度以账号 Limits 为准。"
+  },
+
+  "nvidia": {
+    "base_url": "https://integrate.api.nvidia.com/v1",
+    "api_key_env": "NVIDIA_API_KEY",
+    "models": [
+      "minimaxai/minimax-m3.1-flash",
+      "z-ai/glm-5.3-flash",
+      "nvidia/nemotron-3.5-lightning-30b-a3b",
+      "moonshotai/kimi-k3.1-pro",
+      "mistralai/mistral-large-4-1t-a52b"
+    ],
+    "_note": "2026-12-03 核对 NVIDIA 托管目录和单模型免费开发端点。DeepSeek V4.1 Flash、GPT-OSS 20B、Llama 3.1 Nemotron 70B 的免费端点已弃用。"
+  },
+
+  "amd": {
+    "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+    "api_key_env": "AMD_API_KEY",
+    "proxy": false,
+    "models": [
+      "DeepSeek-V4-Flash",
+      "DeepSeek-V4.1-Flash",
+      "Qwen3.8-Flash-Next",
+      "Qwen3.8-27B",
+      "GLM-5.3-Flash",
+      "MiMo-V2.6-Flash",
+      "Gemma-4-31B-IT",
+      "MiniCPM5-2B"
+    ],
+    "_note": "AMD Radeon Cloud Token Factory（中国区）。可用模型以账号目录为准，试用目录的 pricing 表示每日额度点数。"
+  },
+
+  "openai": {
+    "base_url": "https://api.openai.com/v1",
+    "api_key_env": "OPENAI_API_KEY",
+    "models": ["gpt-6-luna"],
+    "_note": "OpenAI 官方 API。请使用项目 API Key，并确认项目具有目标模型的访问权限。"
+  },
+
+  "openrouter": {
+    "base_url": "https://openrouter.ai/api/v1",
+    "api_key_env": "OPENROUTER_API_KEY",
+    "headers": { "HTTP-Referer": "http://localhost", "X-Title": "Prism" },
+    "models": [
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "deepseek/deepseek-v4.1-flash-1017"
+    ]
+  },
+
+  "relay": {
+    "base_url": "",
+    "api_key_env": "RELAY_API_KEY",
+    "models": []
+  }
+}
