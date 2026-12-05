@@ -4,17 +4,20 @@ import base64
 import codecs
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from itertools import islice
+import json
 import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import shutil
 import signal
-from stat import S_ISREG
 import subprocess
 import sys
 
 import anyio
+
+from local_paths import is_plain_directory, is_plain_file, pin_directory
 
 MAX_TEXT_BYTES = 256 * 1024
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -30,7 +33,48 @@ _IGNORED_DIRECTORIES = {
     ".pytest_cache",
     ".idea",
     ".vscode",
+    ".gradle",
+    ".mvn",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".turbo",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    "coverage",
+    "logs",
+    "out",
 }
+_IGNORED_DISCOVERY_FILES = {
+    ".flattened-pom.xml",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+}
+_IGNORED_DISCOVERY_SUFFIXES = {".log", ".min.js", ".min.css", ".map"}
+_KEY_MANIFESTS = (
+    "readme*",
+    "agents.md",
+    "claude.md",
+    "pom.xml",
+    "build.gradle*",
+    "settings.gradle*",
+    "package.json",
+    "pyproject.toml",
+    "go.mod",
+    "cargo.toml",
+    "dockerfile",
+    "docker-compose*.yml",
+    "docker-compose*.yaml",
+    "application*.yml",
+    "application*.yaml",
+    "application*.properties",
+)
+_TREE_TRUNCATED = '结果已截断，请对具体子目录调用 tree(directory="...") 继续查看。'
+_FIND_TRUNCATED = "结果已截断（建议改用 tree 查看目录结构，或缩小 directory/pattern）。"
+_GREP_TRUNCATED = "结果已截断，请缩小搜索范围。"
+_SEARCH_BUDGET = "搜索预算已用完，请缩小搜索范围。"
 _PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".ppk"}
 _ENV_TEMPLATES = {".env.example", ".env.sample", ".env.template"}
 _BINARY_EXTENSIONS = {".exe", ".dll", ".so", ".dylib", ".class", ".jar", ".bin"}
@@ -133,9 +177,9 @@ def resolve_path(root, name, *, directory=False, allow_missing=False, write=Fals
     return target
 
 
-def _read_bytes(target, limit, *, prefix=False):
-    expected = target.stat()
-    if not S_ISREG(expected.st_mode):
+def _read_bytes(target, limit, *, prefix=False, directory=None):
+    expected = directory.stat(target.name) if directory is not None else target.stat()
+    if not is_plain_file(expected):
         raise ValueError("请选择普通文件。")
     if expected.st_size > limit and not prefix:
         raise ValueError(f"文件超过 {limit // 1024} KiB。")
@@ -145,12 +189,17 @@ def _read_bytes(target, limit, *, prefix=False):
         | getattr(os, "O_NONBLOCK", 0)
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    with os.fdopen(os.open(target, flags), "rb") as stream:
+    fd = (
+        directory.open_read(target.name)
+        if directory is not None
+        else os.open(target, flags)
+    )
+    with os.fdopen(fd, "rb") as stream:
         current = os.fstat(stream.fileno())
         if (
-            not S_ISREG(current.st_mode)
-            or (current.st_dev, current.st_ino) != (expected.st_dev, expected.st_ino)
-            or target.resolve(strict=True) != target
+            not is_plain_file(current)
+            or not os.path.samestat(expected, current)
+            or (directory is None and target.resolve(strict=True) != target)
         ):
             raise ValueError("读取前文件发生变化，请重试。")
         content = stream.read(limit if prefix else limit + 1)
@@ -182,12 +231,12 @@ def read_file(root, path):
     return decode_text(text_bytes(resolve_path(root, path)))
 
 
-def workspace_instructions(root):
+def workspace_instructions(root, *, directory=None):
     limit = 16 * 1024
     for name in ("AGENTS.md", "CLAUDE.md"):
         try:
-            target = resolve_path(root, name)
-            content = _read_bytes(target, limit, prefix=True)
+            target = root / name if directory is not None else resolve_path(root, name)
+            content = _read_bytes(target, limit, prefix=True, directory=directory)
             if b"\x00" in content:
                 continue
             value = codecs.getincrementaldecoder("utf-8")().decode(
@@ -235,36 +284,266 @@ def read_image(root, path):
     return WorkspaceImage(mime, base64.b64encode(content).decode("ascii"), target.name)
 
 
-def _entries(root, directory):
-    start = resolve_path(root, directory, directory=True)
-    root = root.resolve(strict=True)
-    journal_roots = _journal_roots()
-    for visited, (current, folders, names) in enumerate(
-        os.walk(start, followlinks=False)
-    ):
-        if visited >= 20_000:
-            raise ValueError("遍历的目录过多，请缩小搜索范围。")
-        folder = Path(current)
-        folders[:] = sorted(
-            name
-            for name in folders
-            if not _private(name)
-            and name.casefold() not in _IGNORED_DIRECTORIES
-            and not any(
-                (folder / name).is_relative_to(journal) for journal in journal_roots
-            )
-            and not (folder / name).is_symlink()
-            and not getattr(folder / name, "is_junction", lambda: False)()
-        )
-        for name in sorted(names):
-            if (
-                not _private(name)
-                and not (folder / name).is_symlink()
-                and not any(
-                    (folder / name).is_relative_to(journal) for journal in journal_roots
-                )
+def _is_ignored_dir(rel_parts, name):
+    lower = name.casefold()
+    return lower in _IGNORED_DIRECTORIES or (
+        lower == "log" and all(part.casefold() != "src" for part in rel_parts)
+    )
+
+
+def _is_discovery_noise_file(name, explicit_pattern=None):
+    lower = name.casefold()
+    pattern = explicit_pattern.casefold().rsplit("/", 1)[-1] if explicit_pattern else ""
+    if lower in _IGNORED_DISCOVERY_FILES:
+        return lower.rsplit(".", 1)[0] not in pattern
+    return any(
+        lower.endswith(suffix) and suffix not in pattern
+        for suffix in _IGNORED_DISCOVERY_SUFFIXES
+    )
+
+
+def _directory(root, directory):
+    requested = root
+    for part in _parts(directory):
+        requested /= part
+        if requested.is_symlink() or requested.is_junction():
+            raise ValueError("探索目录不允许使用符号链接或联接。")
+    target = resolve_path(root, directory, directory=True)
+    if requested != target:
+        raise ValueError("请选择工作区中的原始目录路径。")
+    return target
+
+
+def _sort_key(path):
+    return path.name.casefold(), path.name
+
+
+class _Discovery:
+    """Count all encountered nodes, including entries excluded from output."""
+
+    def __init__(self, root, directory, node_limit, explicit_pattern=None):
+        self.root = Path(root).absolute()
+        try:
+            with pin_directory(self.root):
+                self.start = _directory(self.root, directory)
+        except NotADirectoryError as error:
+            raise ValueError("请选择工作区中的原始目录路径。") from error
+        self.journals = _journal_roots()
+        self.remaining = node_limit
+        self.truncated = False
+        self.explicit_pattern = explicit_pattern
+
+    def scan(self, folder):
+        directories, files = [], []
+        parts = folder.relative_to(self.root).parts
+        try:
+            _directory(self.root, folder.relative_to(self.root).as_posix())
+            with pin_directory(folder) as pinned, pinned.scandir() as entries:
+                for entry in islice(entries, self.remaining):
+                    self.remaining -= 1
+                    path = folder / entry.name
+                    try:
+                        if (
+                            not entry.name.isprintable()
+                            or _private(entry.name)
+                            or any(
+                                path.is_relative_to(journal)
+                                for journal in self.journals
+                            )
+                        ):
+                            continue
+                        info = entry.stat(follow_symlinks=False)
+                        if is_plain_directory(info):
+                            if not _is_ignored_dir(parts, entry.name):
+                                directories.append(path)
+                        elif is_plain_file(info) and not _is_discovery_noise_file(
+                            entry.name, self.explicit_pattern
+                        ):
+                            files.append(path)
+                    except OSError:
+                        continue
+        except (OSError, ValueError, RuntimeError):
+            return [], []
+        if not self.remaining:
+            # A partial directory would depend on filesystem iteration order.
+            self.truncated = True
+            return [], []
+        return sorted(directories, key=_sort_key), sorted(files, key=_sort_key)
+
+
+def _entries(scan):
+    pending = [scan.start]
+    while pending:
+        folders, files = scan.scan(pending.pop())
+        for file in files:
+            yield file.relative_to(scan.root).as_posix(), file.name
+        if scan.truncated:
+            break
+        pending.extend(reversed(folders))
+
+
+def _bounded_lines(lines, max_lines, byte_limit, notice, *, truncated=False):
+    output = []
+    size = 0
+    available = byte_limit - len(notice.encode("utf-8"))
+    for line in lines:
+        if line is None:
+            truncated = True
+            break
+        width = len(line.encode("utf-8", errors="replace")) + 1
+        if len(output) >= max_lines or size + width > available:
+            truncated = True
+            break
+        output.append(line)
+        size += width
+    if truncated:
+        output.append(notice)
+    return "\n".join(output)
+
+
+def _layout(scan, depth):
+    def walk(level, directories, files):
+        prefix = "  " * level
+        manifests, regular = [], []
+        for file in files:
+            if any(
+                fnmatchcase(file.name.casefold(), pattern) for pattern in _KEY_MANIFESTS
             ):
-                yield (folder / name).relative_to(root).as_posix(), name
+                manifests.append(file)
+            else:
+                regular.append(file)
+        for file in manifests:
+            yield prefix + file.name
+        for child in directories:
+            nested, child_files = scan.scan(child)
+            if scan.truncated:
+                yield None
+                return
+            yield f"{prefix}{child.name}/ ({len(nested)} dirs, {len(child_files)} files)"
+            if level + 1 < depth:
+                yield from walk(level + 1, nested, child_files)
+                if scan.truncated:
+                    return
+        for file in regular[:12]:
+            yield prefix + file.name
+        if len(regular) > 12:
+            yield f"{prefix}… (+{len(regular) - 12} more files)"
+
+    directories, files = scan.scan(scan.start)
+    if scan.truncated:
+        yield None
+    else:
+        yield from walk(0, directories, files)
+
+
+def _tree(root, directory=".", max_depth=2, max_entries=160):
+    if type(max_depth) is not int or not 1 <= max_depth <= 4:
+        raise ValueError("max_depth 须在 1 至 4 之间。")
+    if type(max_entries) is not int or not 20 <= max_entries <= 300:
+        raise ValueError("max_entries 须在 20 至 300 之间。")
+    scan = _Discovery(root, directory, 10_000)
+    return (
+        _bounded_lines(
+            _layout(scan, max_depth), max_entries, 16 * 1024, _TREE_TRUNCATED
+        )
+        or "没有可显示的文件或目录。"
+    )
+
+
+def _manifest_path(root, name):
+    target = resolve_path(root, name)
+    if (
+        target != root / name
+        or target.is_symlink()
+        or target.is_junction()
+        or not target.is_file()
+    ):
+        raise ValueError("请选择工作区中的原始文件路径。")
+    return target
+
+
+def _manifest(root, name):
+    try:
+        target = _manifest_path(root, name)
+        with pin_directory(target.parent) as folder:
+            return decode_text(_read_bytes(target, 64 * 1024, directory=folder))
+    except (OSError, ValueError, RuntimeError):
+        return ""
+
+
+def workspace_overview(root: Path) -> str:
+    scan = _Discovery(root, ".", 3_000)
+    pom = re.sub(r"<!--.*?(?:-->|\Z)", "", _manifest(scan.root, "pom.xml"), flags=re.S)
+    opening = re.search(r"<modules\s*>", pom)
+    modules = []
+    if opening:
+        closing = re.search(r"</modules\s*>", pom[opening.end() :])
+        if closing:
+            section = pom[opening.end() : opening.end() + closing.start()]
+            modules = re.findall(r"<module\s*>([^<&]{1,256})</module\s*>", section)
+    try:
+        package = json.loads(_manifest(scan.root, "package.json") or "{}")
+    except (ValueError, RecursionError):
+        package = {}
+    workspaces = package.get("workspaces") if isinstance(package, dict) else None
+    if isinstance(workspaces, dict):
+        workspaces = workspaces.get("packages")
+    modules = sorted(
+        {
+            name.strip()
+            for name in modules
+            if name.strip() and name.strip().isprintable()
+        }
+    )
+    workspaces = (
+        sorted(
+            {
+                name.strip()
+                for name in workspaces
+                if isinstance(name, str) and name.strip().isprintable()
+            }
+        )
+        if isinstance(workspaces, list)
+        else []
+    )
+
+    notice = "... (overview truncated)"
+    # One displayed level plus each child's direct counts visits two levels.
+    layout = _bounded_lines(_layout(scan, 1), 3000, 2304, notice).splitlines()
+    layout_truncated = bool(layout and layout[-1] == notice)
+    if layout_truncated:
+        layout.pop()
+
+    def lines():
+        yield "Workspace layout (depth <= 2):"
+        yield from layout
+        if modules:
+            yield f"Maven modules ({len(modules)}):"
+            yield from ("  " + name for name in modules)
+        if workspaces:
+            yield "NPM/Yarn workspaces:"
+            yield from ("  " + name for name in workspaces)
+        if not (modules or workspaces):
+            candidates = (
+                "settings.gradle",
+                "settings.gradle.kts",
+                "pyproject.toml",
+                "Cargo.toml",
+                "go.mod",
+                "docker-compose.yml",
+                "README.md",
+            )
+            present = []
+            for name in candidates:
+                try:
+                    _manifest_path(scan.root, name)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                present.append(name)
+            if present:
+                yield "Key entry files: " + ", ".join(present)
+
+    return _bounded_lines(lines(), 3000, 4 * 1024, notice, truncated=layout_truncated)
 
 
 def _pattern(value, *, empty=False):
@@ -283,13 +562,24 @@ def _glob(relative, name, pattern):
 
 def _find(root, pattern, directory="."):
     pattern = _pattern(pattern).replace("\\", "/")
+    scan = _Discovery(root, directory, 40_000, pattern)
     matches = []
-    for scanned, (relative, name) in enumerate(_entries(root, directory)):
-        if scanned == 20_000 or len(matches) == 200:
-            return "\n".join(sorted(matches)) + "\n结果已截断，请缩小搜索范围。"
+    matched_bytes = 0
+    for scanned, (relative, name) in enumerate(_entries(scan)):
+        if scanned >= 20_000:
+            scan.truncated = True
+            break
         if _glob(relative, name, pattern):
+            matched_bytes += len(relative.encode("utf-8", errors="replace")) + 1
             matches.append(relative)
-    return "\n".join(sorted(matches)) or "没有匹配的文件。"
+            if len(matches) > 150 or matched_bytes > 16 * 1024:
+                break
+    return (
+        _bounded_lines(
+            sorted(matches), 150, 16 * 1024, _FIND_TRUNCATED, truncated=scan.truncated
+        )
+        or "没有匹配的文件。"
+    )
 
 
 def _matcher(pattern, case_sensitive):
@@ -312,23 +602,50 @@ def _matcher(pattern, case_sensitive):
     return lambda line: match in (line if case_sensitive else line.casefold())
 
 
-def _grep(root, pattern, directory=".", file_glob=None, case_sensitive=False):
+def _grep(
+    root, pattern, directory=".", file_glob=None, case_sensitive=False, files_only=False
+):
     if not isinstance(case_sensitive, bool):
         raise ValueError("case_sensitive 须为布尔值。")
+    if not isinstance(files_only, bool):
+        raise ValueError("files_only 须为布尔值。")
     matches = []
     total = inspected = 0
     match = _matcher(_pattern(pattern), case_sensitive)
     glob = _pattern(file_glob).replace("\\", "/") if file_glob is not None else None
-    for scanned, (relative, name) in enumerate(_entries(root, directory)):
+    scan = _Discovery(root, directory, 40_000, glob)
+    for scanned, (relative, name) in enumerate(_entries(scan)):
         if scanned >= 20_000 or inspected >= 8 * 1024 * 1024:
+            scan.truncated = True
             break
         if glob is not None and not _glob(relative, name, glob):
             continue
         try:
-            contents = text_bytes(resolve_path(root, relative))
+            target = resolve_path(scan.root, relative)
+            if (
+                target != scan.root / relative
+                or target.is_symlink()
+                or target.is_junction()
+            ):
+                continue
+            check_text_extension(target)
+            limit = min(MAX_TEXT_BYTES, 8 * 1024 * 1024 - inspected)
+            with pin_directory(target.parent) as folder:
+                if (
+                    limit < MAX_TEXT_BYTES
+                    and limit < folder.stat(target.name).st_size <= MAX_TEXT_BYTES
+                ):
+                    scan.truncated = True
+                    break
+                contents = _read_bytes(target, limit, directory=folder)
             inspected += len(contents)
             lines = decode_text(contents).splitlines()
         except (OSError, ValueError):
+            continue
+        if files_only:
+            count = sum(bool(match(line[:4096])) for line in lines)
+            if count:
+                matches.append((-count, relative))
             continue
         for number, line in enumerate(lines, 1):
             if not match(line[:4096]):
@@ -336,11 +653,21 @@ def _grep(root, pattern, directory=".", file_glob=None, case_sensitive=False):
             entry = f"{relative}:{number}: {line[:2048]}"
             total += len(entry.encode("utf-8")) + 1
             if total > 32 * 1024 - 80 or len(matches) == 100:
-                return "\n".join(matches) + "\n结果已截断，请缩小搜索范围。"
+                return _bounded_lines(
+                    matches, 100, 32 * 1024, _GREP_TRUNCATED, truncated=True
+                )
             matches.append(entry)
+    if files_only:
+        lines = (
+            f"{relative} ({-count} matches)" for count, relative in sorted(matches)
+        )
+        notice = _SEARCH_BUDGET if scan.truncated else _GREP_TRUNCATED
+        output = _bounded_lines(lines, 100, 16 * 1024, notice, truncated=scan.truncated)
     else:
-        return "\n".join(matches) or "没有匹配的文本。"
-    return "\n".join(matches) + "\n搜索预算已用完，请缩小搜索范围。"
+        output = _bounded_lines(
+            matches, 100, 32 * 1024, _SEARCH_BUDGET, truncated=scan.truncated
+        )
+    return output or "没有匹配的文本。"
 
 
 def _read_lines(root, file_path, offset=1, limit=200):
@@ -377,6 +704,7 @@ def _read_lines(root, file_path, offset=1, limit=200):
 
 async def execute_read_tool(root, name, args):
     reads = {
+        "tree": _tree,
         "find": _find,
         "grep": _grep,
         "read": _read_lines,
@@ -416,6 +744,16 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
 
     tools = [
         schema(
+            "tree",
+            "Inspect a compact directory layout and key manifests before exploring a repository.",
+            {
+                "directory": path,
+                "max_depth": {**positive, "maximum": 4},
+                "max_entries": {"type": "integer", "minimum": 20, "maximum": 300},
+            },
+            [],
+        ),
+        schema(
             "find",
             "Recursively find workspace files by glob. Paths are relative to the workspace.",
             {"pattern": search, "directory": path},
@@ -423,12 +761,14 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
         ),
         schema(
             "grep",
-            "Search matching UTF-8 workspace files using a simple regex or literal text.",
+            "Search UTF-8 workspace files using a simple regex or literal text. "
+            "Use files_only to rank files by matching line count.",
             {
                 "pattern": search,
                 "directory": path,
                 "file_glob": search,
                 "case_sensitive": {"type": "boolean"},
+                "files_only": {"type": "boolean"},
             },
             ["pattern"],
         ),

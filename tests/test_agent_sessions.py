@@ -65,18 +65,22 @@ def test_journal_preserves_tool_history_across_models_and_restarts(tmp_path):
     assert session_view["estimated_context_tokens"] == estimate_context_tokens(
         expected_history
     )
-    assert session_view["turns"] == [
-        {
-            "user": "读配置文件",
-            "reply": "已读。",
-            "model": "first",
-            "thinking": "查找标题。",
-            "tools": [{"name": "read", "status": "ok", "call_id": "call_1"}],
-            "edits": [],
-            "edit_results": [],
-            "auto_edits": [],
-        }
-    ]
+    assert len(session_view["turns"]) == 1
+    turn = dict(session_view["turns"][0])
+    user_at = turn.pop("user_at")
+    reply_at = turn.pop("reply_at")
+    assert isinstance(user_at, float) and isinstance(reply_at, float)
+    assert reply_at >= user_at
+    assert turn == {
+        "user": "读配置文件",
+        "reply": "已读。",
+        "model": "first",
+        "thinking": "查找标题。",
+        "tools": [{"name": "read", "status": "ok", "call_id": "call_1"}],
+        "edits": [],
+        "edit_results": [],
+        "auto_edits": [],
+    }
 
 
 def test_compact_updates_model_context_but_retains_visible_turns(tmp_path):
@@ -260,3 +264,125 @@ def test_undo_of_new_file_moves_expected_bytes_out_of_workspace(tmp_path, monkey
     assert store.undo(session, identifier)["status"] == "undone"
     assert not relative.exists()
     assert recycled.read_bytes() == b"new content"
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "junction"])
+def test_archive_operations_require_a_plain_archive_directory(tmp_path, alias_kind):
+    store = AgentSessionStore(tmp_path / "sessions")
+    active = uuid4()
+    archived = uuid4()
+    store.start(active, model="mock")
+    store.start(archived, model="mock")
+    store.delete(archived)
+    external = tmp_path / "other"
+    archive_dir = store.root / "archived"
+    archive_dir.rename(external)
+    archive_record = external / f"{archived}.jsonl"
+    original = archive_record.read_bytes()
+    if alias_kind == "junction":
+        if os.name != "nt":
+            pytest.skip("Windows Junction")
+        import _winapi
+
+        _winapi.CreateJunction(str(external), str(archive_dir))
+    else:
+        try:
+            archive_dir.symlink_to(external, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks unavailable")
+    try:
+        with pytest.raises(ValueError):
+            store.list_archived_sessions()
+        with pytest.raises(ValueError):
+            store.delete(active)
+        with pytest.raises(ValueError):
+            store.restore(archived)
+        with pytest.raises(ValueError):
+            store.purge_archived(archived)
+        assert archive_record.read_bytes() == original
+        assert store.get(active)
+        with pytest.raises(KeyError):
+            store.get(archived)
+    finally:
+        if alias_kind == "junction":
+            archive_dir.rmdir()
+        else:
+            archive_dir.unlink()
+
+
+def test_archived_file_symlink_is_not_restored_or_deleted(tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    session = uuid4()
+    store.start(session, model="mock")
+    store.delete(session)
+    archived = store.root / "archived" / f"{session}.jsonl"
+    original = tmp_path / "original.jsonl"
+    archived.rename(original)
+    try:
+        archived.symlink_to(original)
+    except OSError:
+        pytest.skip("Symlinks unavailable")
+    try:
+        assert store.list_archived_sessions() == []
+        with pytest.raises(ValueError):
+            store.restore(session)
+        with pytest.raises(ValueError):
+            store.purge_archived(session)
+        assert archived.is_symlink()
+        assert original.is_file()
+    finally:
+        archived.unlink()
+
+
+def test_purge_keeps_a_record_with_a_stale_file_version(tmp_path):
+    from local_paths import pin_directory
+
+    record = tmp_path / "record.jsonl"
+    record.write_text("initial", encoding="utf-8")
+    with pin_directory(tmp_path) as folder:
+        old = folder.stat(record.name)
+        record.write_text("new revision", encoding="utf-8")
+        with pytest.raises(ValueError, match="替换"):
+            folder.unlink(record.name, expected=old)
+    assert record.read_text(encoding="utf-8") == "new revision"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX archive capture")
+def test_posix_archive_capture_preserves_a_different_entry(tmp_path, monkeypatch):
+    from local_paths import pin_directory
+
+    record = tmp_path / "record.jsonl"
+    retained = tmp_path / "retained.jsonl"
+    record.write_text("initial", encoding="utf-8")
+    with pin_directory(tmp_path) as folder:
+        first_listing = folder.stat(record.name)
+        record.rename(retained)
+        record.write_text("other record", encoding="utf-8")
+        # Model a stale pre-capture observation. The actual capture probes
+        # its own descriptor, so it must retain the different entry.
+        monkeypatch.setattr(folder, "stat", lambda _name: first_listing)
+        with pytest.raises(ValueError, match="替换"):
+            folder.unlink(record.name, expected=first_listing)
+    assert record.read_text(encoding="utf-8") == "other record"
+    assert retained.read_text(encoding="utf-8") == "initial"
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [
+        "record.jsonl",
+        "retained.jsonl",
+    ]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Junction")
+def test_session_store_refuses_a_junction_in_the_configured_root(tmp_path):
+    import _winapi
+
+    real_data = tmp_path / "real_data"
+    real_data.mkdir()
+    alias = tmp_path / "alias"
+    _winapi.CreateJunction(str(real_data), str(alias))
+    try:
+        store = AgentSessionStore(alias / "sessions")
+        with pytest.raises((ValueError, OSError)):
+            store.start(uuid4(), model="mock")
+        assert list(real_data.iterdir()) == []
+    finally:
+        alias.rmdir()

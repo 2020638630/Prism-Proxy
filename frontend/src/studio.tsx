@@ -65,7 +65,7 @@ function formatHours(hours: number | null) {
 function VramBudgetBar({ watchdog }: { watchdog?: WatchdogStatus }) {
   const b = watchdog?.vram_budget
   if (!b || !b.total_mib) {
-    return <div className="guardrail-strip">
+    return <div className="guardrail-strip data-panel">
       <span>GGUF / 生图显存 97% 动态预算将在连接带 CUDA 观测的实例后自动呈现。</span>
       <span className="tabular">{watchdog?.cuda_ok === false ? 'CUDA 未就绪' : '待采集'}</span>
     </div>
@@ -76,47 +76,47 @@ function VramBudgetBar({ watchdog }: { watchdog?: WatchdogStatus }) {
   const hasBreakdown = b.weights_mib != null
 
   return <div>
-    <div className="metric-pair" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-      <span style={{ fontWeight: 600 }}>
+    <div className="metric-pair vram-heading">
+      <strong>
         97% 显存上限观测（{watchdog?.gpu_name || 'Colab GPU'} · 总计 {fmtGiB(total)}）
-      </span>
-      <span className="tabular" style={{ color: 'var(--text-secondary)' }}>
+      </strong>
+      <span className="tabular vram-caption">
         可用上限 {fmtGiB(b.usable_mib)} · 保留 {fmtGiB(b.reserved_mib)} (3%)
       </span>
     </div>
 
     <div className="vram-bar" role="meter" aria-label="97% 显存动态预算" aria-valuemin={0} aria-valuemax={total} aria-valuenow={b.used_mib ?? 0}>
       {hasBreakdown ? <>
-        <div className="vram-seg" style={{ width: `${pct(b.driver_mib)}%`, background: '#64748B' }} title={`Driver ${fmtGiB(b.driver_mib)}`} />
-        <div className="vram-seg" style={{ width: `${pct(b.fixed_mib)}%`, background: '#94A3B8' }} title={`Fixed ${fmtGiB(b.fixed_mib)}`} />
-        <div className="vram-seg" style={{ width: `${pct(b.weights_mib)}%`, background: 'var(--model-colab)' }} title={`模型权重 ${fmtGiB(b.weights_mib)}`} />
-        <div className="vram-seg" style={{ width: `${pct(b.kv_cache_mib)}%`, background: 'var(--model-openai)' }} title={`KV Cache ${fmtGiB(b.kv_cache_mib)}`} />
+        <div className="vram-seg vram-driver" style={{ width: `${pct(b.driver_mib)}%` }} title={`Driver ${fmtGiB(b.driver_mib)}`} />
+        <div className="vram-seg vram-fixed" style={{ width: `${pct(b.fixed_mib)}%` }} title={`Fixed ${fmtGiB(b.fixed_mib)}`} />
+        <div className="vram-seg vram-used" style={{ width: `${pct(b.weights_mib)}%` }} title={`模型权重 ${fmtGiB(b.weights_mib)}`} />
+        <div className="vram-seg vram-kv" style={{ width: `${pct(b.kv_cache_mib)}%` }} title={`KV Cache ${fmtGiB(b.kv_cache_mib)}`} />
       </> : <>
-        <div className="vram-seg" style={{ width: `${pct(b.used_mib)}%`, background: 'var(--model-colab)' }} title={`已用显存 ${fmtGiB(b.used_mib)}`} />
-        <div className="vram-seg" style={{ width: `${pct(b.headroom_mib)}%`, background: 'var(--model-openai)', opacity: 0.45 }} title={`97% 内可用余量 ${fmtGiB(b.headroom_mib)}`} />
+        <div className="vram-seg vram-used" style={{ width: `${pct(b.used_mib)}%` }} title={`已用显存 ${fmtGiB(b.used_mib)}`} />
+        <div className="vram-seg vram-remaining" style={{ width: `${pct(b.headroom_mib)}%` }} title={`97% 内可用余量 ${fmtGiB(b.headroom_mib)}`} />
       </>}
     </div>
 
-    <div className="vram-legend" style={{ marginTop: 8 }}>
+    <div className="vram-legend">
       {hasBreakdown ? <>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: '#64748B' }} />Driver {fmtGiB(b.driver_mib)}</span>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: '#94A3B8' }} />Fixed {fmtGiB(b.fixed_mib)}</span>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--model-colab)' }} />权重 {fmtGiB(b.weights_mib)}</span>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--model-openai)' }} />KV ({b.kv_dtype || 'auto'}) {fmtGiB(b.kv_cache_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-driver" />Driver {fmtGiB(b.driver_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-fixed" />Fixed {fmtGiB(b.fixed_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-used" />权重 {fmtGiB(b.weights_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-kv" />KV ({b.kv_dtype || 'auto'}) {fmtGiB(b.kv_cache_mib)}</span>
       </> : <>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--model-colab)' }} />已观测占用 {fmtGiB(b.used_mib)}</span>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--model-openai)', opacity: 0.6 }} />97% 可用余量 {fmtGiB(b.headroom_mib)}</span>
-        <span className="legend-item"><span className="legend-swatch" style={{ background: 'var(--seg-track)' }} />3% 系统保留 {fmtGiB(b.reserved_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-used" />已观测占用 {fmtGiB(b.used_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-remaining" />97% 可用余量 {fmtGiB(b.headroom_mib)}</span>
+        <span className="legend-item"><span className="legend-swatch vram-reserved" />3% 系统保留 {fmtGiB(b.reserved_mib)}</span>
       </>}
     </div>
   </div>
 }
 
-function ColabComputeBar({ colab, generating }: { colab: Colab; generating: boolean }) {
+function ColabComputeBar({ colab, generating, onGraceChange }: { colab: Colab; generating: boolean; onGraceChange: (active: boolean) => void }) {
   const { health } = colab
   const [action, setAction] = useState<'start' | 'stop'>()
   const [actionError, setActionError] = useState('')
-  const [trayOpen, setTrayOpen] = useState(false)
+  const [trayOpen, setTrayOpen] = useState(() => localStorage.getItem('prism.colab-tray') === '1')
   const [logs, setLogs] = useState('')
   const [logError, setLogError] = useState('')
   const [logLoading, setLogLoading] = useState(false)
@@ -130,6 +130,9 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
   const [tickDelta, setTickDelta] = useState(0)
 
   const phase = health?.phase
+  const idleDetails = (!phase || phase === 'idle') && !watchdog?.alive && !usage
+  const inGrace = Boolean(watchdog?.alive && watchdog.in_grace)
+  useEffect(() => onGraceChange(inGrace), [inGrace, onGraceChange])
   const working = isWorking(phase)
   const elapsed = useElapsed(health?.started_at && phase !== 'error' ? Date.parse(health.started_at) : undefined, 1000)
   const controls = health?.colab_control_available && !colab.error && !action && !working
@@ -232,7 +235,7 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
   const idleRemainingS = watchdog?.idle_remaining_s != null ? Math.max(0, watchdog.idle_remaining_s - tickDelta) : null
   const tone = action ? 'warn' : colab.error ? 'bad' : phaseTone(health)
 
-  return <section className={'glass-island glass-specular compute-bar-shell' + (watchdog?.in_grace ? ' is-flowing' : '')}>
+  return <section className={'glass-island glass-specular compute-bar-shell' + (inGrace ? ' is-warning' : '')}>
     <div className="compute-bar-main">
       <div className="compute-metrics">
         <div className="metric-pair">
@@ -277,12 +280,12 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
 
       <div className="compute-actions">
         {watchdog?.alive && (
-          <button type="button" className="btn-liquid-primary btn-sm" disabled={extending} onClick={() => void extendWatchdog()}>
+          <button type="button" className={inGrace ? 'btn-liquid-primary btn-sm' : 'btn-soft-glass btn-sm'} disabled={extending} onClick={() => void extendWatchdog()}>
             <Clock3 size={14} />{extending ? '续期中…' : '+30m 续期'}
           </button>
         )}
 
-        {(phase === 'idle' || phase === 'error' || !phase) && (
+        {(!watchdog?.alive && (phase === 'idle' || phase === 'error' || !phase)) && (
           <button type="button" className="btn-liquid-primary btn-sm" disabled={!controls || (phase !== 'idle' && phase !== 'error')}
             onClick={() => void run('start')}>
             <Play size={14} />一键启动 Colab
@@ -314,21 +317,26 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
           onClick={() => {
             const next = !trayOpen
             setTrayOpen(next)
-            if (next && health?.colab_control_available && !logs && !logLoading) void loadLogs()
+            localStorage.setItem('prism.colab-tray', next ? '1' : '0')
+            if (next && !idleDetails && health?.colab_control_available && !logs && !logLoading) void loadLogs()
           }}>
           <span>{trayOpen ? '收起细节' : '展开细节'}</span>
-          <ChevronDown size={14} style={{ transform: trayOpen ? 'rotate(180deg)' : undefined, transition: 'transform 0.2s ease' }} />
+          <ChevronDown size={14} className={'tray-chevron' + (trayOpen ? ' is-turned' : '')} />
         </button>
       </div>
     </div>
 
     {(actionError || health?.last_error || extendMsg) && (
-      <div style={{ marginTop: 10 }}>
+      <div className="compute-feedback">
         {extendMsg && <Notice tone="good">{extendMsg}</Notice>}
         {(actionError || health?.last_error) && <Notice>{actionError || health?.last_error}</Notice>}
       </div>
     )}
 
+    <div className="guardrail-strip data-panel is-locked">
+      <span className="actions"><LockKeyhole size={14} aria-hidden="true" />Agent 成本护栏</span>
+      <Badge>已锁定</Badge>
+    </div>
     {trayOpen && (
       <div className="compute-tray">
         {watchdog?.in_grace && (
@@ -341,10 +349,11 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
           <p className="micro">Colab 一键启停与 Watchdog 需要在 Windows 上配置 <code>COLAB_CLI_PATH</code>（若仅使用本地 8000 端口服务，仍可直接生图）。</p>
         )}
 
+        {idleDetails ? <p className="micro">启动 Colab GPU 后将实时显示 97% 显存预算、CCU 余额与远端日志。</p> : <>
         <VramBudgetBar watchdog={watchdog} />
 
         <div className="tray-grid">
-          <div className="guardrail-strip">
+          <div className="guardrail-strip data-panel">
             <span>
               {usageError
                 ? `点数查询：${usageError}`
@@ -358,18 +367,15 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
               </button>
             )}
           </div>
-          <div className="guardrail-strip">
-            <span>Agent 成本护栏：仅只读状态，禁止关闭 Watchdog 或上调限额</span>
-            <span className="tabular" style={{ color: 'var(--text-muted)' }}>LOCKED</span>
-          </div>
+
         </div>
 
         {watchdogNote && <span className="micro">{watchdogNote}</span>}
 
         {health?.colab_control_available && (
           <div className="log-view">
-            <div className="actions" style={{ justifyContent: 'space-between' }}>
-              <span className="micro"><List size={13} style={{ display: 'inline', marginRight: 5 }} />Colab 最近 30 行日志</span>
+            <div className="actions studio-split">
+              <span className="micro"><List size={13} className="log-heading-icon" />Colab 最近 30 行日志</span>
               <button type="button" className="btn-ghost-glass" disabled={logLoading} onClick={() => void loadLogs()}>
                 <RefreshCw size={13} />{logLoading ? '读取中…' : '刷新日志'}
               </button>
@@ -377,6 +383,7 @@ function ColabComputeBar({ colab, generating }: { colab: Colab; generating: bool
             <pre>{logLoading ? '正在读取…' : logError || logs || '暂无日志'}</pre>
           </div>
         )}
+        </>}
       </div>
     )}
   </section>
@@ -443,7 +450,7 @@ function ShareCard({ visible }: { visible: boolean }) {
     }
   }
 
-  return <section className="data-panel colab-card">
+  return <section className="surface colab-card">
     <SectionHeader title="临时外网分享" description="仅开放生图 · 随机密码保护"
       actions={<Badge tone={busy ? 'warn' : state?.running ? 'good' : ''} dot>{busy ? '处理中…' : state?.running ? '进行中' : '未开启'}</Badge>} />
     {!state?.running ? <>
@@ -455,8 +462,8 @@ function ShareCard({ visible }: { visible: boolean }) {
         <Share2 size={14} />生成临时分享链接
       </button>
     </> : <>
-      <div className="log-view" style={{ display: 'grid', gap: 6 }}>
-        <div style={{ wordBreak: 'break-all' }}><strong>链接：</strong>{state.url}</div>
+      <div className="log-view share-log">
+        <div className="share-url"><strong>链接：</strong>{state.url}</div>
         <div><strong>账号：</strong><code>{state.username}</code> &nbsp; <strong>密码：</strong><code>{state.password}</code></div>
       </div>
       <div className="actions">
@@ -514,6 +521,7 @@ export function Studio({ colab }: { colab: Colab }) {
   const busy = busySince !== undefined
   const elapsed = useElapsed(busySince)
   const url = useImageUrl(selected?.image)
+  const [watchdogInGrace, setWatchdogInGrace] = useState(false)
   const ready = !colab.error && colab.health?.phase === 'ready' && colab.health.status === 'ok'
 
   useEffect(() => {
@@ -630,18 +638,18 @@ export function Studio({ colab }: { colab: Colab }) {
 
   return <div className="scroll-module">
     <div className="module-inner">
-      <ColabComputeBar colab={colab} generating={busy} />
+      <ColabComputeBar colab={colab} generating={busy} onGraceChange={setWatchdogInGrace} />
 
       <div className="studio-grid">
         <div className="studio-preview">
-          <section className="data-panel canvas-panel">
+          <section className="surface canvas-panel">
             <SectionHeader title="生图画布 · Qwen-Image-2.1"
               actions={selected && !busy && (
                 <button className="icon-button" type="button" aria-label="全屏预览" onClick={() => setLightbox(true)}>
                   <Expand size={16} />
                 </button>
               )} />
-            <div className={'canvas' + (busy ? ' is-flowing' : '')} aria-busy={busy}>
+            <div className={'canvas data-panel' + (busy ? ' is-working' : selected ? '' : ' is-idle-empty')} aria-busy={busy}>
               {busy ? (
                 <div className="canvas-placeholder">
                   <span className="canvas-skeleton" aria-hidden="true" />
@@ -663,7 +671,7 @@ export function Studio({ colab }: { colab: Colab }) {
 
             {selected && !busy && (
               <div className="preview-footer">
-                <div className="tabular" style={{ fontSize: 13, color: 'var(--text-secondary)' }}>
+                <div className="tabular preview-meta">
                   <strong>{selected.width} × {selected.height}</strong> · {selected.steps} 步 · Seed {selected.seed} · {selected.elapsed.toFixed(1)}s
                 </div>
                 <div className="actions">
@@ -675,12 +683,12 @@ export function Studio({ colab }: { colab: Colab }) {
             {feedback && <Notice tone="good">{feedback}</Notice>}
           </section>
 
-          <form className="glass-island glass-specular parameter-card" style={{ borderRadius: 'var(--radius-lg)' }}
+          <form className="glass-island glass-specular parameter-card"
             onSubmit={event => { event.preventDefault(); void generate() }}>
             <label className="field">提示词
-              <textarea placeholder="描述场景、主体、光线与构图…" rows={3} value={prompt} onChange={event => setPrompt(event.target.value)}
+              <textarea placeholder="描述场景、主体、光线与构图…" title="Enter 生成单行提示词，Ctrl+Enter 生成多行提示词" rows={3} value={prompt} onChange={event => setPrompt(event.target.value)}
                 onKeyDown={event => {
-                  if (event.ctrlKey && event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229 && (event.ctrlKey || !prompt.includes('\n'))) {
                     event.preventDefault()
                     event.currentTarget.form?.requestSubmit()
                   }
@@ -702,7 +710,7 @@ export function Studio({ colab }: { colab: Colab }) {
                   <button key={item.id} type="button" aria-pressed={preset === item.id}
                     className="preset" onClick={() => choosePreset(item.id)}>
                     <strong>{item.label}</strong>
-                    {item.width > 0 && <span className="tabular" style={{ fontSize: 12 }}>{item.width}×{item.height}</span>}
+                    {item.width > 0 && <span className="tabular preset-dimensions">{item.width}×{item.height}</span>}
                   </button>
                 ))}
               </div>
@@ -715,8 +723,8 @@ export function Studio({ colab }: { colab: Colab }) {
             </fieldset>
 
             <details>
-              <summary className="micro" style={{ cursor: 'pointer' }}>高级参数（步数 {steps} / Seed {seed}）</summary>
-              <div style={{ display: 'grid', gap: 10, marginTop: 10 }}>
+              <summary className="micro advanced-summary">高级参数（步数 {steps} / Seed {seed}）</summary>
+              <div className="advanced-fields">
                 <label className="field">采样步数 ({steps})
                   <input type="range" min="10" max="50" value={steps} onChange={event => setSteps(Number(event.target.value))} />
                 </label>
@@ -731,9 +739,9 @@ export function Studio({ colab }: { colab: Colab }) {
 
             {needsKey && <label className="field">网关 Bearer 密钥<input type="password" autoComplete="off" value={key} onChange={event => setKey(event.target.value)} /></label>}
 
-            <div className="actions" style={{ justifyContent: 'space-between' }}>
-              <span className="micro">{!ready ? '请先在顶部算力条启动或连接 Colab GPU' : 'Ctrl + Enter 快捷生成'}</span>
-              <button type="submit" className="btn-liquid-primary" disabled={!ready || busy}>
+            <div className="actions studio-split">
+              <span className="micro">{!ready ? '请先在顶部算力条启动或连接 Colab GPU' : 'Enter / Ctrl+Enter 生成'}</span>
+              <button type="submit" className={ready && !watchdogInGrace && !lightbox ? 'btn-liquid-primary' : 'btn-soft-glass'} disabled={!ready || busy}>
                 <Sparkles size={15} />{busy ? '正在生成…' : '生成图片'}
               </button>
             </div>
@@ -742,7 +750,7 @@ export function Studio({ colab }: { colab: Colab }) {
         </div>
 
         <div className="studio-controls">
-          <section className="data-panel history-panel">
+          <section className="surface history-panel">
             <SectionHeader title="作品画廊" actions={<Badge>{history.length} / 50</Badge>} />
             {galleryError && <Notice>{galleryError}</Notice>}
             {history.length > 0 ? (
@@ -752,7 +760,7 @@ export function Studio({ colab }: { colab: Colab }) {
                 ))}
               </div>
             ) : (
-              <div className="empty"><ImageIcon size={20} style={{ margin: '0 auto 6px', display: 'block' }} />暂无历史图片</div>
+              <div className="empty"><ImageIcon size={20} className="empty-gallery-icon" />暂无历史图片</div>
             )}
           </section>
 
@@ -772,9 +780,24 @@ export function Studio({ colab }: { colab: Colab }) {
               <button className="btn-liquid-primary btn-sm" type="button" onClick={() => reuse(selected)}><RotateCcw size={14} />复用参数</button>
               {url && <a className="btn-soft-glass" href={url} download={'qwen-' + selected.seed + '.png'}><Download size={14} />下载 PNG</a>}
               {history.some(item => item.id === selected.id) && (
-                <button className="btn-soft-glass btn-danger" type="button" disabled={removing} onClick={() => void remove(selected)}>
-                  <Trash2 size={14} />删除
-                </button>
+                <AlertDialog.Root>
+                  <AlertDialog.Trigger asChild>
+                    <button className="btn-soft-glass btn-danger" type="button" disabled={removing}>
+                      <Trash2 size={14} />删除
+                    </button>
+                  </AlertDialog.Trigger>
+                  <AlertDialog.Portal>
+                    <AlertDialog.Overlay className="overlay gallery-delete-overlay" />
+                    <AlertDialog.Content className="modal gallery-delete-modal">
+                      <AlertDialog.Title>删除这张图片？</AlertDialog.Title>
+                      <AlertDialog.Description>确认后将从本地作品画廊移除这张图片。</AlertDialog.Description>
+                      <div className="actions dialog-actions">
+                        <AlertDialog.Cancel className="button">取消</AlertDialog.Cancel>
+                        <AlertDialog.Action className="button danger-filled" onClick={() => void remove(selected)}>确认删除</AlertDialog.Action>
+                      </div>
+                    </AlertDialog.Content>
+                  </AlertDialog.Portal>
+                </AlertDialog.Root>
               )}
             </div>
             {galleryError && <Notice>{galleryError}</Notice>}

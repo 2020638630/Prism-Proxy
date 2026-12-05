@@ -439,5 +439,6 @@ def test_python_agent_read_only_refuses_unadvertised_write(monkeypatch, tmp_path
         "find",
         "grep",
         "read",
+        "tree",
     }
     assert "不提供这个工具" in requests[1][1]["messages"][-1]["content"]

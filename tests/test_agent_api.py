@@ -124,3 +124,207 @@ def test_restored_session_keeps_vision_attachment_and_per_message_model(tmp_path
     assert tagged[0][0] == image_message
     assert tagged[-1][0]["reasoning_content"] == "Synthetic provider reasoning"
     assert store.get(session_id)["turns"][0]["attachments"][0]["url"] == url
+
+
+def test_workspace_folder_browse_route(tmp_path):
+    repo = tmp_path / "demo-repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    notes = tmp_path / "notes"
+    notes.mkdir()
+    (tmp_path / ".secret").mkdir()
+    (tmp_path / "readme.txt").write_text("ignore file\n", encoding="utf-8")
+
+    with local_test_client(vp.app) as client:
+        assert (
+            client.get(
+                "/local/pi-workspace/browse",
+                headers={"Origin": "http://example.invalid"},
+            ).status_code
+            == 403
+        )
+
+        root_res = client.get("/local/pi-workspace/browse")
+        assert root_res.status_code == 200
+        root_data = root_res.json()
+        assert root_data["roots"] and isinstance(root_data["shortcuts"], list)
+        assert isinstance(root_data["entries"], list)
+
+        target_res = client.get(
+            "/local/pi-workspace/browse", params={"path": str(tmp_path)}
+        )
+        assert target_res.status_code == 200
+        payload = target_res.json()
+        assert payload["path"] == str(tmp_path.resolve())
+        assert payload["parent"] == str(tmp_path.resolve().parent)
+        assert [(e["name"], e["is_repo"]) for e in payload["entries"]] == [
+            ("demo-repo", True),
+            ("notes", False),
+        ]
+
+        assert (
+            client.get(
+                "/local/pi-workspace/browse",
+                params={"path": str(tmp_path / "missing")},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.get(
+                "/local/pi-workspace/browse", params={"path": "relative/path"}
+            ).status_code
+            == 400
+        )
+
+
+def test_archived_sessions_restore_purge_and_turn_timestamps(monkeypatch, tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(vp, "SESSIONS", store)
+    first_id, second_id = str(uuid4()), str(uuid4())
+    for sid, title in ((first_id, "First"), (second_id, "Second")):
+        store.start(sid, model="gemini-3.8-flash", title=title)
+        store.append_messages(sid, [{"role": "user", "content": f"hello {title}"}])
+        store.append_messages(sid, [{"role": "assistant", "content": f"reply {title}"}])
+
+    with local_test_client(vp.app) as client:
+        detail = client.get(f"/v1/agent/sessions/{first_id}").json()
+        assert isinstance(detail["turns"][0]["user_at"], float)
+        assert isinstance(detail["turns"][0]["reply_at"], float)
+
+        assert (
+            client.get(
+                "/v1/agent/sessions/archived",
+                headers={"Origin": "http://example.invalid"},
+            ).status_code
+            == 403
+        )
+        assert client.get("/v1/agent/sessions/archived").json() == {"sessions": []}
+
+        assert (
+            client.delete(f"/v1/agent/sessions/{first_id}", headers=ORIGIN).status_code
+            == 200
+        )
+        assert (
+            client.delete(f"/v1/agent/sessions/{second_id}", headers=ORIGIN).status_code
+            == 200
+        )
+        archived = client.get("/v1/agent/sessions/archived").json()["sessions"]
+        assert {item["session_id"] for item in archived} == {first_id, second_id}
+        assert all(isinstance(item["archived_at"], float) for item in archived)
+
+        restored = client.post(
+            f"/v1/agent/sessions/archived/{first_id}/restore", headers=ORIGIN
+        )
+        assert restored.status_code == 200
+        assert restored.json() == {"status": "restored", "session_id": first_id}
+        assert [
+            s["session_id"] for s in client.get("/v1/agent/sessions").json()["sessions"]
+        ] == [first_id]
+
+        purged_one = client.delete(
+            f"/v1/agent/sessions/archived/{second_id}", headers=ORIGIN
+        )
+        assert purged_one.status_code == 200
+        assert client.get("/v1/agent/sessions/archived").json() == {"sessions": []}
+        assert (
+            client.delete(
+                f"/v1/agent/sessions/archived/{second_id}", headers=ORIGIN
+            ).status_code
+            == 404
+        )
+
+        client.delete(f"/v1/agent/sessions/{first_id}", headers=ORIGIN)
+        endpoint = "/v1/agent/sessions/archived"
+        visible = client.get(endpoint).json()["sessions"]
+        purged_all = client.request(
+            "DELETE", endpoint, headers=ORIGIN, json=_purge_selection(visible)
+        )
+        assert purged_all.status_code == 200
+        assert purged_all.json() == {"status": "purged", "purged": 1}
+        assert client.get("/v1/agent/sessions/archived").json() == {"sessions": []}
+
+
+def _purge_selection(rows):
+    return {
+        "targets": [
+            {
+                "session_id": row["session_id"],
+                "archive_version": row["archive_version"],
+            }
+            for row in rows
+        ]
+    }
+
+
+def _archive_example(store, number):
+    session_id = str(uuid4())
+    store.start(session_id, model="gemini-3.8-flash", title=f"Example {number}")
+    store.delete(session_id)
+    return session_id
+
+
+def test_bulk_purge_only_deletes_confirmed_visible_entries(monkeypatch, tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(vp, "SESSIONS", store)
+    identifiers = {_archive_example(store, number) for number in range(103)}
+    archive = store.root / "archived"
+    damaged = archive / f"{uuid4()}.jsonl"
+    damaged.write_bytes(b"unreadable journal\n")
+    stray = archive / "notes.jsonl"
+    stray.write_bytes(b"synthetic fixture\n")
+    endpoint = "/v1/agent/sessions/archived"
+
+    with local_test_client(vp.app) as client:
+        rows = client.get(endpoint).json()["sessions"]
+        visible = {row["session_id"] for row in rows}
+        assert len(visible) == 100
+        assert visible <= identifiers
+
+        late = _archive_example(store, "created after confirmation")
+        assert client.delete(endpoint, headers=ORIGIN).status_code == 422
+        assert all(
+            (archive / f"{identifier}.jsonl").is_file() for identifier in visible
+        )
+
+        response = client.request(
+            "DELETE", endpoint, headers=ORIGIN, json=_purge_selection(rows)
+        )
+        assert response.status_code == 200
+        assert response.json() == {"status": "purged", "purged": 100}
+        survivors = {path.stem for path in archive.glob("*.jsonl")}
+        assert survivors == (identifiers - visible) | {late, damaged.stem, stray.stem}
+
+
+def test_bulk_purge_stale_confirmation_does_not_delete_other_entries(
+    monkeypatch, tmp_path
+):
+    store = AgentSessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(vp, "SESSIONS", store)
+    unchanged = _archive_example(store, "unchanged")
+    changed = _archive_example(store, "changed")
+    endpoint = "/v1/agent/sessions/archived"
+
+    with local_test_client(vp.app) as client:
+        rows = client.get(endpoint).json()["sessions"]
+        by_id = {row["session_id"]: row for row in rows}
+        selection = _purge_selection([by_id[unchanged], by_id[changed]])
+        store.restore(changed)
+        store.append_messages(changed, [{"role": "user", "content": "new message"}])
+        store.delete(changed)
+
+        duplicate = _purge_selection([by_id[unchanged], by_id[unchanged]])
+        assert (
+            client.request(
+                "DELETE", endpoint, headers=ORIGIN, json=duplicate
+            ).status_code
+            == 409
+        )
+        response = client.request("DELETE", endpoint, headers=ORIGIN, json=selection)
+        assert response.status_code == 409
+        assert "重新确认" in response.json()["error"]["message"]
+        assert {
+            row["session_id"] for row in client.get(endpoint).json()["sessions"]
+        } == {
+            unchanged,
+            changed,
+        }

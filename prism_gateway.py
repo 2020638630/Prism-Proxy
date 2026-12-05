@@ -60,6 +60,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 from local_settings import BudgetSettings, ModelListSettings, ModelPriceSettings
 from agent_sessions import SESSIONS
 import agent_tools
+from local_paths import is_plain_directory, is_plain_file, pin_directory
 import pi_runtime
 from proxy_access import (
     ObservedCORSMiddleware,
@@ -2334,6 +2335,109 @@ def pi_workspace(request: Request):
     }
 
 
+_BROWSE_SKIP_DIRS = frozenset(
+    {
+        "$recycle.bin",
+        "system volume information",
+        "node_modules",
+        "__pycache__",
+        "recovery",
+    }
+)
+
+
+def _browse_workspace_directory(selection: str | None = None) -> dict:
+    if os.name == "nt":
+        roots = []
+        for drive in os.listdrives():
+            try:
+                with pin_directory(drive):
+                    roots.append({"name": drive.rstrip("\\") or drive, "path": drive})
+            except (OSError, ValueError):
+                continue
+    else:
+        roots = [{"name": "/", "path": "/"}]
+
+    shortcuts: list[dict[str, str]] = []
+    seen_shortcuts: set[Path] = set()
+    default_dir = Path(__file__).resolve().parent.parent
+    candidates = [
+        ("当前项目上级", default_dir),
+        ("用户目录", Path.home()),
+        ("桌面", Path.home() / "Desktop"),
+        ("文档", Path.home() / "Documents"),
+    ]
+    for label, candidate in candidates:
+        if candidate in seen_shortcuts:
+            continue
+        try:
+            with pin_directory(candidate):
+                seen_shortcuts.add(candidate)
+                shortcuts.append({"name": label, "path": str(candidate)})
+        except (OSError, ValueError):
+            continue
+
+    target = Path(selection) if selection else default_dir
+    entries: list[dict[str, Any]] = []
+    try:
+        with pin_directory(target) as folder, folder.scandir() as children:
+            for entry in sorted(children, key=lambda item: item.name.casefold()):
+                name = entry.name
+                if name.startswith((".", "$")) or name.casefold() in _BROWSE_SKIP_DIRS:
+                    continue
+                try:
+                    if not is_plain_directory(entry.stat(follow_symlinks=False)):
+                        continue
+                except OSError:
+                    continue
+                try:
+                    with folder.child(name) as child:
+                        git_entry = child.stat(".git")
+                        is_repo = is_plain_directory(git_entry) or is_plain_file(
+                            git_entry
+                        )
+                except (OSError, ValueError):
+                    is_repo = False
+                entries.append(
+                    {"name": name, "path": str(target / name), "is_repo": is_repo}
+                )
+                if len(entries) >= 300:
+                    break
+            instructions = agent_tools.workspace_instructions(target, directory=folder)
+    except PermissionError as exc:
+        raise PermissionError(f"没有权限读取目录：{target}") from exc
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "目录不存在、路径无效或包含链接，请输入本机绝对路径。"
+        ) from exc
+
+    parent = str(target.parent) if target.parent != target else None
+    return {
+        "path": str(target),
+        "name": target.name or str(target),
+        "parent": parent,
+        "instructions_file": instructions[0] if instructions else None,
+        "roots": roots,
+        "shortcuts": shortcuts,
+        "entries": entries,
+    }
+
+
+@app.get("/local/pi-workspace/browse")
+async def pi_browse_workspace(request: Request, path: str = ""):
+    if not _can_manage_providers(request):
+        return _err("目录浏览仅限本机控制台访问", 403)
+    try:
+        data = await run_in_threadpool(
+            _browse_workspace_directory, path.strip() or None
+        )
+    except PermissionError as exc:
+        return _err(str(exc), 403)
+    except ValueError as exc:
+        return _err(str(exc), 400, "invalid_request_error")
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
 @app.post("/v1/agent/workspace")
 def pi_check_workspace(body: pi_runtime.PiWorkspaceSelection, request: Request):
     if not _can_manage_providers(request):
@@ -2425,6 +2529,70 @@ def pi_list_sessions(request: Request):
     )
 
 
+@app.get("/v1/agent/sessions/archived")
+def pi_list_archived_sessions(request: Request):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return JSONResponse(
+            {"sessions": SESSIONS.list_archived_sessions()},
+            headers={"Cache-Control": "no-store"},
+        )
+    except (ValueError, OSError) as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+
+
+class ArchivedSessionPurgeTarget(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: uuid.UUID
+    archive_version: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ArchivedSessionPurgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    targets: list[ArchivedSessionPurgeTarget] = Field(min_length=1, max_length=100)
+
+
+@app.delete("/v1/agent/sessions/archived")
+def pi_purge_all_archived_sessions(body: ArchivedSessionPurgeRequest, request: Request):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return SESSIONS.purge_all_archived(
+            (target.session_id, target.archive_version) for target in body.targets
+        )
+    except ValueError as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+    except OSError:
+        return _err("无法读取或删除已归档会话。", 409, "invalid_request_error")
+
+
+@app.post("/v1/agent/sessions/archived/{session_id}/restore")
+def pi_restore_archived_session(session_id: uuid.UUID, request: Request):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return SESSIONS.restore(str(session_id))
+    except KeyError:
+        return _err("已归档会话不存在。", 404, "invalid_request_error")
+    except (ValueError, OSError) as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+
+
+@app.delete("/v1/agent/sessions/archived/{session_id}")
+def pi_purge_archived_session(session_id: uuid.UUID, request: Request):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return SESSIONS.purge_archived(str(session_id))
+    except KeyError:
+        return _err("已归档会话不存在。", 404, "invalid_request_error")
+    except (ValueError, OSError) as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+
+
 @app.get("/v1/agent/sessions/{session_id}")
 def pi_get_session(session_id: uuid.UUID, request: Request):
     if not _can_manage_providers(request):
@@ -2447,7 +2615,7 @@ def pi_delete_session(session_id: uuid.UUID, request: Request):
         SESSIONS.delete(str(session_id))
     except KeyError:
         return _err("会话不存在。", 404, "invalid_request_error")
-    except ValueError as exc:
+    except (ValueError, OSError) as exc:
         return _err(str(exc), 409, "invalid_request_error")
     return {"status": "archived"}
 

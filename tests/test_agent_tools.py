@@ -87,6 +87,10 @@ def test_workspace_rejects_windows_junction_escape(tmp_path):
     try:
         with pytest.raises(ValueError, match="超出"):
             tools.read_file(public, "alias/outside.txt")
+        assert "alias" not in tools._tree(public)
+        assert "outside.txt" not in tools.workspace_overview(public)
+        with pytest.raises(ValueError):
+            tools._tree(public, "alias")
     finally:
         link.rmdir()
 
@@ -139,9 +143,15 @@ def test_read_image_requires_valid_magic_and_capability(tmp_path):
             for tool in tools.tool_definitions(permission, **flags)
         }
 
-    assert names("read_only", recycle_available=True) == {"find", "grep", "read"}
+    assert names("read_only", recycle_available=True) == {
+        "tree",
+        "find",
+        "grep",
+        "read",
+    }
     assert names("ask", image_capable=True, recycle_available=True) == {
         "find",
+        "tree",
         "grep",
         "read",
         "read_image",
@@ -150,6 +160,143 @@ def test_read_image_requires_valid_magic_and_capability(tmp_path):
         "delete",
         "run_command",
     }
+
+
+def _fixture_file(root, name, content=""):
+    file = root / name
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(content, encoding="utf-8")
+    return file
+
+
+def test_tree_depth_priority_file_folding_and_truncation(tmp_path):
+    _fixture_file(tmp_path, "pom.xml", "<project/>")
+    _fixture_file(tmp_path, "README.md")
+    _fixture_file(tmp_path, "src/main/java/pkg/Main.java")
+    for index in range(18):
+        _fixture_file(tmp_path, f"source-{index:02}.txt")
+    shallow = tools._tree(tmp_path, max_depth=1)
+    assert shallow.startswith("pom.xml\nREADME.md\n")
+    assert "src/ (1 dirs, 0 files)" in shallow
+    assert "main/" not in shallow and "… (+6 more files)" in shallow
+    assert "pkg/ (0 dirs, 1 files)" in tools._tree(tmp_path, max_depth=4)
+    for index in range(30):
+        (tmp_path / f"module-{index:02}").mkdir()
+    bounded = tools._tree(tmp_path, max_entries=20)
+    assert len(bounded.splitlines()) == 21
+    assert "结果已截断" in bounded
+    for args in (
+        {"max_depth": 0},
+        {"max_depth": 5},
+        {"max_depth": True},
+        {"max_entries": 19},
+        {"max_entries": 301},
+    ):
+        with pytest.raises(ValueError):
+            tools._tree(tmp_path, **args)
+
+
+def test_discovery_hides_noise_and_keeps_java_log_package(tmp_path, monkeypatch):
+    journal = tmp_path / "data" / "agent_sessions"
+    monkeypatch.setattr(tools, "_JOURNAL_ROOT", journal)
+    for name in (
+        ".git/config",
+        ".env",
+        ".env.local",
+        "private.key",
+        "data/agent_sessions/session.jsonl",
+        "log/runtime.txt",
+        "logs/runtime.txt",
+        "out/built.java",
+        "src/main/java/com/foo/log/Business.java",
+        "trace.log",
+        ".flattened-pom.xml",
+        "package-lock.json",
+        "dist.js.map",
+    ):
+        _fixture_file(tmp_path, name, "example discovery text")
+    result = tools._tree(tmp_path, max_depth=4)
+    assert "log/" not in result and "logs/" not in result
+    assert "log/ (0 dirs, 1 files)" in tools._tree(tmp_path, "src/main/java/com/foo")
+    for name in (
+        ".git",
+        ".env",
+        "private.key",
+        "agent_sessions",
+        "trace.log",
+        "package-lock.json",
+    ):
+        assert name not in result
+    for path in (".git", "data/agent_sessions"):
+        with pytest.raises(ValueError):
+            tools._tree(tmp_path, path)
+    assert tools._find(tmp_path, "*.java") == "src/main/java/com/foo/log/Business.java"
+    assert tools._find(tmp_path, "*.log") == "trace.log"
+    assert tools._find(tmp_path, "package-lock*") == "package-lock.json"
+    assert tools.read_file(tmp_path, "trace.log") == "example discovery text"
+    assert tools.read_file(tmp_path, ".flattened-pom.xml") == "example discovery text"
+
+
+def test_tree_rejects_even_an_in_workspace_symlink(tmp_path):
+    _fixture_file(tmp_path, "actual/file.txt")
+    try:
+        (tmp_path / "alias").symlink_to(tmp_path / "actual", target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("symbolic links are unavailable")
+    assert "alias" not in tools._tree(tmp_path)
+    with pytest.raises(ValueError, match="链接"):
+        tools._tree(tmp_path, "alias")
+
+
+def test_files_only_grep_counts_matching_lines_and_honors_explicit_globs(tmp_path):
+    _fixture_file(tmp_path, "z.txt", "Match match\nmatch\n")
+    _fixture_file(tmp_path, "a.txt", "match\n")
+    _fixture_file(tmp_path, "ignored.log", "match\n" * 5)
+    assert (
+        tools._grep(tmp_path, "match", files_only=True)
+        == "z.txt (2 matches)\na.txt (1 matches)"
+    )
+    assert (
+        tools._grep(tmp_path, "match", file_glob="*.log", files_only=True)
+        == "ignored.log (5 matches)"
+    )
+    assert (
+        tools._grep(tmp_path, "match", file_glob="a.txt", files_only=False)
+        == "a.txt:1: match"
+    )
+    assert tools._grep(tmp_path, "absent", files_only=True) == "没有匹配的文本。"
+    with pytest.raises(ValueError, match="files_only"):
+        tools._grep(tmp_path, "match", files_only=1)
+
+
+def test_overview_is_deterministic_and_parses_both_manifest_formats(tmp_path):
+    _fixture_file(tmp_path, "service-b/src/A.java")
+    _fixture_file(tmp_path, "service-a/src/B.java")
+    _fixture_file(
+        tmp_path,
+        "pom.xml",
+        """
+        <!DOCTYPE project [<!ENTITY leak SYSTEM "file:///synthetic-private">]>
+        <project><!-- <modules><module>comment</module></modules> -->
+        <modules><module>service-b</module><module>service-a</module><module>&leak;</module></modules>
+        </project>
+    """,
+    )
+    _fixture_file(
+        tmp_path,
+        "package.json",
+        '{"workspaces":{"packages":["packages/b","packages/a"]}}',
+    )
+    overview = tools.workspace_overview(tmp_path)
+    assert overview == tools.workspace_overview(tmp_path)
+    assert "Maven modules (2):\n  service-a\n  service-b" in overview
+    assert "NPM/Yarn workspaces:\n  packages/a\n  packages/b" in overview
+    assert "comment" not in overview and "leak" not in overview
+    for index in range(100):
+        (tmp_path / f"组件{index:03}-{('甲' * 40)}").mkdir()
+    overview = tools.workspace_overview(tmp_path)
+    assert len(overview.encode("utf-8")) <= 4096
+    assert overview.endswith("... (overview truncated)")
 
 
 def test_instructions_size_and_preference(tmp_path):
@@ -305,3 +452,56 @@ def test_command_timeout_ends_windows_descendant(tmp_path):
             assert code.value != 259  # STILL_ACTIVE
         finally:
             kernel.CloseHandle(handle)
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "junction"])
+def test_workspace_browser_rejects_directory_links(tmp_path, alias_kind):
+    from prism_gateway import _browse_workspace_directory
+
+    real = tmp_path / "real"
+    nested = real / "nested"
+    nested.mkdir(parents=True)
+    (nested / ".git").mkdir()
+    link = tmp_path / "alias"
+    if alias_kind == "junction":
+        if os.name != "nt":
+            pytest.skip("Windows Junction")
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks unavailable")
+    try:
+        children = _browse_workspace_directory(str(tmp_path))["entries"]
+        assert {entry["name"] for entry in children} == {"real"}
+        for selection in (link, link / "nested"):
+            with pytest.raises(ValueError, match="路径"):
+                _browse_workspace_directory(str(selection))
+        actual = _browse_workspace_directory(str(real))["entries"]
+        assert actual == [{"name": "nested", "path": str(nested), "is_repo": True}]
+    finally:
+        if alias_kind == "junction":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+def test_pinned_directory_keeps_its_identity(tmp_path):
+    from local_paths import pin_directory
+
+    original = tmp_path / "original"
+    displaced = tmp_path / "displaced"
+    original.mkdir()
+    (original / "inside.txt").touch()
+    with pin_directory(original) as pinned:
+        if os.name == "nt":
+            with pytest.raises(OSError):
+                original.rename(displaced)
+        else:
+            original.rename(displaced)
+            original.mkdir()
+            (original / "other.txt").touch()
+        assert pinned.iter_names() == ["inside.txt"]

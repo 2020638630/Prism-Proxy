@@ -1,33 +1,20 @@
 import { useEffect, useRef, useState } from 'react'
 import { Activity } from 'lucide-react'
-import { APIError, api, message, phaseLabel, type Health } from './api'
+import { APIError, api, message, modelColor, phaseLabel, type Health } from './api'
 import { modelPlatforms, type Inventory } from './model-catalog'
-import { Notice, Sheet } from './ui'
+import { ChoicePopup, Notice, Sheet } from './ui'
 
-export function ModelSelect({ inventory, model, setModel, disabled, includeImages = false }: {
-  inventory: Inventory; model: string; setModel: (model: string) => void; disabled: boolean; includeImages?: boolean
+export function ModelCombobox({ inventory, model, setModel, disabled, includeImages = false, open, onOpenChange, direction = 'up' }: {
+  inventory?: Inventory; model: string; setModel: (model: string) => void; disabled?: boolean; includeImages?: boolean
+  open?: boolean; onOpenChange?: (open: boolean) => void; direction?: 'up' | 'down'
 }) {
-  const [platformId, setPlatformId] = useState('')
-  const platforms = modelPlatforms(inventory, includeImages)
-  const platform = platforms.find(item => item.id === platformId)
-  const selected = platform?.models.some(item => item.id === model) ? model : ''
-  return <div className="model-selectors">
-    <label className="field">平台
-      <select className="appearance-none" value={platform?.id ?? ''} disabled={disabled || !platforms.length} onChange={event => {
-        setPlatformId(event.target.value)
-        setModel('')
-      }}>
-        <option value="" disabled>{platforms.length ? '选择平台' : '没有已启用的平台'}</option>
-        {platforms.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-      </select>
-    </label>
-    <label className="field">模型
-      <select className="appearance-none" value={selected} disabled={disabled || !platform} onChange={event => setModel(event.target.value)}>
-        <option value="" disabled>{platform ? '选择模型' : '请先选择平台'}</option>
-        {platform?.models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-      </select>
-    </label>
-  </div>
+  const platforms = inventory ? modelPlatforms(inventory, includeImages) : []
+  const options = platforms.flatMap(platform => platform.models.map(item => ({
+    value: item.id, label: item.label, group: platform.title,
+  })))
+  return <ChoicePopup searchable showId color={modelColor} options={options} ariaLabel="模型" value={model}
+    placeholder={inventory ? '选择模型' : '加载模型…'} onChange={setModel} disabled={disabled || !options.length}
+    direction={direction} open={open} onOpenChange={onOpenChange} compact className="model-combobox" />
 }
 
 export function GatewayKey({ value, onChange }: { value: string; onChange: (key: string) => void }) {
@@ -84,7 +71,7 @@ export function ModelConnectionTest({ inventory, onClose }: { inventory: Invento
 
   return <Sheet title="模型连通性测试" description={image ? '读取 Colab 隧道健康状态，无需生成图片。' : '向所选模型发送一次短请求，计入正常用量。'} onClose={onClose}>
     <form className="editor-form" onSubmit={event => { event.preventDefault(); void test() }}>
-      <ModelSelect inventory={inventory} model={model} setModel={id => { setModel(id); setResult(undefined) }} disabled={running} includeImages />
+      <ModelCombobox inventory={inventory} model={model} setModel={id => { setModel(id); setResult(undefined) }} disabled={running} includeImages direction="down" />
       {!image && <GatewayKey value={key} onChange={setKey} />}
       <button className="button primary" type="submit" disabled={running || !selected}><Activity size={16} />{running ? '测试中…' : image ? '检查隧道' : '发送测试'}</button>
       {result && <Notice tone={result.ok ? 'good' : 'bad'}>{result.text}</Notice>}

@@ -112,3 +112,7 @@ export const quantity = (value: number, short = false) =>
   value >= 1000 ? (short ? compact(value) + ' (' + number(value) + ')' : number(value) + ' (' + compact(value) + ')') : number(value)
 export const dollars = (value: number, precision = 2) => '$' + value.toFixed(precision)
 export const message = (error: unknown) => error instanceof Error ? error.message : '操作失败'
+
+export function smartDollars(value: number): string {
+  return dollars(value, value > 0 && value < 1 ? 4 : 2)
+}

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { api, compact, dollars, message, number, put } from './api'
 import { googleServices, nativeCatalog, providerLabel, type Inventory, type Provider } from './model-catalog'
 import { ModelConnectionTest } from './model-controls'
-import { Badge, Notice, PageHeader, SectionHeader, Sheet } from './ui'
+import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
 interface Price { currency: string; input: number; output: number; cached_input: number | null }
 interface Prices { prices: Record<string, Price>; currencies: string[]; used_models: string[] }
@@ -18,8 +18,8 @@ const tabs = [
   ['native', '原生模型'],
 ] as const
 
-function activeTab() {
-  const tab = new URLSearchParams(location.search).get('tab')
+function activeTab(search: string) {
+  const tab = new URLSearchParams(search).get('tab')
   return tabs.find(([id]) => id === tab)?.[0] || 'channels'
 }
 
@@ -58,12 +58,12 @@ function EndpointStrip() {
     } catch { /* ignore clipboard errors */ }
   }
 
-  return <section className="data-panel endpoint-strip">
-    <span style={{ fontSize: 13.5, fontWeight: 500 }}>本地统一代理端点（点击原地复制）</span>
+  return <section className="surface endpoint-strip">
+    <span className="endpoint-label">本地统一代理端点（点击原地复制）</span>
     <div className="endpoint-chips">
       {endpoints.map(item => {
         const copied = copiedKey === item.key
-        return <button key={item.key} type="button" className={'endpoint-chip' + (copied ? ' is-copied' : '')}
+        return <button key={item.key} type="button" className={'endpoint-chip mono' + (copied ? ' is-copied' : '')}
           onClick={() => void copyUrl(item.key, item.url)}>
           {copied ? <Check size={14} /> : <Copy size={14} />}
           <span>{copied ? `已复制 · ${item.url}` : `${item.label}: ${item.url}`}</span>
@@ -95,6 +95,9 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
   })
   const googleProviders = googleServices.flatMap(name => providers.filter(provider => provider.name === name))
   const nativeGroups = nativeCatalog(nativeModels)
+  const enabledGoogle = googleProviders.filter(provider => stateOf(provider) === 'enabled').length + Number(nativeGroups.length > 0)
+  const totalGoogleServices = googleProviders.length + Number(nativeGroups.length > 0)
+  const totalGoogleModels = googleProviders.reduce((count, provider) => count + provider.models.length, nativeModels.length)
   const showGoogle = visible.some(provider => googleServices.includes(provider.name)) ||
     (filter === 'all' && nativeGroups.some(group => matches('Google 谷歌', group.title, group.source, ...group.models)))
   const otherProviders = visible.filter(provider => !googleServices.includes(provider.name))
@@ -144,28 +147,31 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
   return <>
     <div className="toolbar">
       <SearchInput value={search} onChange={setSearch} label="搜索通道或模型" />
-      <select className="appearance-none" aria-label="通道状态" value={filter} onChange={event => setFilter(event.target.value)}>
-        {Object.entries(states).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
+      <GlassSelect ariaLabel="通道状态" value={filter} onChange={setFilter}
+        options={Object.entries(states).map(([value, label]) => ({ value, label }))} compact />
     </div>
     {error && <Notice>{error}</Notice>}
     {showGoogle || otherProviders.length > 0 ? <div className="channel-grid">
-      {showGoogle && <article className="data-panel channel-card">
-        <div className="channel-head"><span className="tile-icon"><Cloud size={17} /></span></div>
-        <h3 style={{ fontSize: 15.5, fontWeight: 620 }}>Google</h3>
+      {showGoogle && <article className="surface channel-card">
+        <div className="channel-head"><span className="tile-icon"><Cloud size={17} /></span>
+          <Badge>{totalGoogleServices} 项服务 · {enabledGoogle} 已启用</Badge>
+        </div>
+        <h3 className="channel-title">Google</h3>
         <p className="micro">{nativeGroups.length || providers.some(provider => provider.name === 'vertex-maas') ? 'Google Cloud Vertex AI、Google AI Studio 和 Colab' : 'Google AI Studio 和 Colab'}</p>
-        <div className="channel-foot" style={{ justifyContent: 'flex-end' }}>
-          <button type="button" className="btn-ghost-glass" onClick={() => setGoogleOpen(true)}>查看 Google 配置<ChevronRight size={15} /></button>
+        <div className="actions"><Badge>聚合</Badge><Badge tone={enabledGoogle ? 'good' : ''} dot>{enabledGoogle ? '已启用' : '无启用项'}</Badge></div>
+        <div className="channel-foot">
+          <span className="tabular">{quantityForCount(totalGoogleModels)} 个模型</span>
+          <button type="button" className="btn-ghost-glass" onClick={() => setGoogleOpen(true)}>查看配置<ChevronRight size={15} /></button>
         </div>
       </article>}
       {otherProviders.map(provider => {
         const label = providerLabel(provider.name)
         const Icon = provider.kind === 'image' ? ImageIcon : MessageSquare
-        return <article className="data-panel channel-card" key={provider.name}>
+        return <article className="surface channel-card" key={provider.name}>
           <div className="channel-head">
             <span className="tile-icon"><Icon size={17} /></span>{providerSwitch(provider)}
           </div>
-          <h3 style={{ fontSize: 15.5, fontWeight: 620 }}>{label.title}</h3>
+          <h3 className="channel-title">{label.title}</h3>
           <p className="micro">{label.source}</p>
           <div className="actions"><Badge>{provider.kind === 'image' ? '生图' : '聊天'}</Badge><ProviderState provider={provider} /></div>
           <div className="channel-foot">
@@ -185,11 +191,11 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
         {editError && <Notice>{editError}</Notice>}
         <div className="actions"><button className="btn-liquid-primary btn-sm" disabled={Boolean(saving)}>{saving ? '保存中…' : '保存模型列表'}</button>
           <button type="button" className="btn-soft-glass" disabled={Boolean(saving)} onClick={() => setEditor(undefined)}>{googleOpen ? '返回 Google 配置' : '取消'}</button></div>
-      </form> : <div style={{ display: 'grid', gap: 12, marginTop: 14 }}>
+      </form> : <div className="google-settings-stack">
         {error && <Notice>{error}</Notice>}
-        {googleProviders.map(provider => <section className="data-panel" key={provider.name} style={{ padding: 12, display: 'grid', gap: 8 }}>
+        {googleProviders.map(provider => <section className="data-panel google-service" key={provider.name}>
           <div className="channel-head">
-            <div><h3 style={{ fontSize: 14.5, fontWeight: 600 }}>{providerLabel(provider.name).title}</h3><p className="micro">{providerLabel(provider.name).source}</p></div>
+            <div><h3 className="settings-group-title">{providerLabel(provider.name).title}</h3><p className="micro">{providerLabel(provider.name).source}</p></div>
             <div className="actions"><ProviderState provider={provider} />{providerSwitch(provider)}</div>
           </div>
           <div className="channel-foot">
@@ -197,9 +203,9 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
             <button type="button" className="btn-ghost-glass" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
           </div>
         </section>)}
-        {nativeGroups.map(group => <details key={group.title} className="data-panel" style={{ padding: 12 }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>{group.title} <span className="micro">({group.models.length} 个模型)</span></summary>
-          <p className="micro" style={{ margin: '6px 0 8px' }}>{group.source}</p>
+        {nativeGroups.map(group => <details key={group.title} className="data-panel google-native">
+          <summary className="native-summary">{group.title} <span className="micro">({group.models.length} 个模型)</span></summary>
+          <p className="micro native-description">{group.source}</p>
           <NativeModelList models={group.models} />
         </details>)}
       </div>}
@@ -235,20 +241,20 @@ function Pricing({ data, inventory, reload, model }: { data: Prices; inventory?:
   return <>
     <div className="toolbar">
       <SearchInput value={search} onChange={setSearch} label="搜索模型 ID" />
-      <label className="actions micro" style={{ cursor: 'pointer' }}><input type="checkbox" checked={missingOnly} onChange={event => setMissingOnly(event.target.checked)} />仅缺价</label>
-      <button type="button" className="btn-liquid-primary btn-sm" style={{ marginLeft: 'auto' }} onClick={() => setEditor('')}><Plus size={15} />新增价格</button>
+      <label className="actions micro price-checkbox"><input type="checkbox" checked={missingOnly} onChange={event => setMissingOnly(event.target.checked)} />仅缺价</label>
+      <button type="button" className="btn-liquid-primary btn-sm price-add" onClick={() => setEditor('')}><Plus size={15} />新增价格</button>
     </div>
     {feedback && <Notice tone="good">{feedback}</Notice>}
-    <div className="data-panel price-panel">
+    <div className="surface price-panel">
       <SectionHeader title="模型价格表" description="每百万 Token 的价格，按配置币种显示。" actions={<Badge>{models.length} 个模型</Badge>} />
       {models.length ? <table className="price-table">
         <thead><tr><th scope="col">模型 ID</th><th scope="col">币种</th><th scope="col">未缓存输入</th><th scope="col">输出</th><th scope="col">缓存命中</th></tr></thead>
         <tbody>{models.map(id => {
           const price = priceOf(id)
-          return <tr key={id} style={{ cursor: 'pointer' }} onClick={() => setEditor(id)}>
-            <th scope="row"><button style={{ border: 'none', background: 'transparent', padding: 0, textAlign: 'left', fontWeight: 500 }} type="button"
+          return <tr key={id} className="price-row" onClick={() => setEditor(id)}>
+            <th scope="row"><button className="price-model-button mono" type="button"
               onClick={event => { event.stopPropagation(); setEditor(id) }}>{id}</button>
-              {!price && <span style={{ marginLeft: 6 }}><Badge tone="warn">缺价</Badge></span>}</th>
+              {!price && <span className="price-missing"><Badge tone="warn">缺价</Badge></span>}</th>
             <td>{price?.currency ?? '—'}</td><td className="tabular">{price ? number(price.input) : '—'}</td>
             <td className="tabular">{price ? number(price.output) : '—'}</td><td className="tabular">{price?.cached_input != null ? number(price.cached_input) : '—'}</td>
           </tr>
@@ -265,6 +271,7 @@ function PriceEditor({ id, price, currencies, close, save }: {
 }) {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [currency, setCurrency] = useState(price?.currency || 'USD')
   return <Sheet title={id ? '编辑模型价格' : '新增模型价格'} description={id || '按所选币种填写每百万 Token 的价格。'}
     onClose={() => { if (!saving) close() }}>
     {id.endsWith(':free') ? <Notice tone="good">免费模型固定按零费用记账。</Notice> :
@@ -275,14 +282,17 @@ function PriceEditor({ id, price, currencies, close, save }: {
         setError(''); setSaving(true)
         try {
           await save({
-            model: String(form.get('model')).trim(), currency: String(form.get('currency')),
+            model: String(form.get('model')).trim(), currency,
             input: Number(form.get('input')), output: Number(form.get('output')),
             cached_input: cached === '' ? null : Number(cached),
           })
         } catch (error) { setError(message(error)) } finally { setSaving(false) }
       }}>
         <label className="field">模型 ID<input name="model" defaultValue={id} readOnly={Boolean(id)} required maxLength={200} /></label>
-        <label className="field">币种<select className="appearance-none" name="currency" defaultValue={price?.currency || 'USD'}>{currencies.map(currency => <option key={currency}>{currency}</option>)}</select></label>
+        <div className="field">币种
+          <GlassSelect ariaLabel="币种" value={currency} onChange={setCurrency} disabled={saving}
+            options={[...new Set([currency, ...currencies])].map(value => ({ value, label: value }))} />
+        </div>
         {([['input', '未缓存输入'], ['output', '输出'], ['cached_input', '缓存命中（可留空）']] as const).map(([key, label]) =>
           <label className="field" key={key}>{label}<input name={key} type="number" min="0" max="1000000000" step="any" required={key !== 'cached_input'} defaultValue={price?.[key] ?? ''} /></label>)}
         {error && <Notice>{error}</Notice>}
@@ -310,7 +320,7 @@ function BudgetForm({ initial }: { initial: Budget }) {
     setFeedback({ text: '', error: false })
   }
 
-  return <form className="data-panel budget-panel" onSubmit={async event => {
+  return <form className="surface budget-panel" onSubmit={async event => {
     event.preventDefault()
     setSaving(true)
     setFeedback({ text: '', error: false })
@@ -327,9 +337,10 @@ function BudgetForm({ initial }: { initial: Budget }) {
     }
   }}>
     <SectionHeader title="全局限额" description="适用于所有会话。限额数值为 0 时关闭对应限制。" />
-    <label className="field" style={{ maxWidth: 260 }}>限额策略
-      <select className="appearance-none" value={mode} onChange={event => setMode(event.target.value as Budget['mode'])}><option value="warn">仅预警</option><option value="block">超限拦截</option></select>
-    </label>
+    <div className="field budget-mode">限额策略
+      <GlassSelect ariaLabel="限额策略" value={mode} onChange={value => setMode(value as Budget['mode'])}
+        options={[{ value: 'warn', label: '仅预警' }, { value: 'block', label: '超限拦截' }]} />
+    </div>
     <div className="budget-grid">
       {limits.map(([key, label]) => {
         const decimal = key === 'daily_cost' || key === 'hard_mult'
@@ -360,15 +371,15 @@ function BudgetTab() {
   return budget ? <BudgetForm initial={budget} /> : <div className="panel empty">正在读取限额…</div>
 }
 
-export function Settings() {
-  const [tab, setTab] = useState(activeTab)
+export function Settings({ search, onNavigate }: { search: string; onNavigate: (path: string) => void }) {
+  const tab = activeTab(search)
   const [inventory, setInventory] = useState<Inventory>()
   const [prices, setPrices] = useState<Prices>()
   const [inventoryError, setInventoryError] = useState('')
   const [priceError, setPriceError] = useState('')
   const [revision, setRevision] = useState(0)
   const [testingModel, setTestingModel] = useState(false)
-  const [model, setModel] = useState(() => new URLSearchParams(location.search).get('model'))
+  const model = new URLSearchParams(search).get('model')
 
   const loadInventory = useCallback(async () => {
     setInventoryError('')
@@ -385,22 +396,8 @@ export function Settings() {
   }, [])
   useEffect(() => { void loadInventory() }, [loadInventory])
   useEffect(() => { if (tab === 'pricing') void loadPrices() }, [tab, loadPrices])
-  useEffect(() => {
-    function sync() {
-      setTab(activeTab())
-      setModel(new URLSearchParams(location.search).get('model'))
-    }
-    window.addEventListener('popstate', sync)
-    return () => window.removeEventListener('popstate', sync)
-  }, [])
-
   function changeTab(next: string) {
-    const url = new URL(location.href)
-    url.searchParams.set('tab', next)
-    url.searchParams.delete('model')
-    history.pushState(null, '', url)
-    setModel(null)
-    setTab(activeTab())
+    onNavigate('/model-settings?tab=' + encodeURIComponent(next))
   }
 
   function refresh() {
@@ -414,7 +411,7 @@ export function Settings() {
       <PageHeader title="模型与服务" description="管理平台通道、模型价格和网关限额。"
         actions={<>
           <button className="btn-soft-glass" type="button" onClick={() => setTestingModel(true)} disabled={!inventory}><Activity size={14} />连通性测试</button>
-          <button className="btn-liquid-primary btn-sm" type="button" onClick={refresh}><RefreshCw size={14} />刷新</button>
+          <button className="btn-ghost-glass" type="button" onClick={refresh}><RefreshCw size={14} />刷新</button>
         </>} />
 
       <EndpointStrip />
@@ -427,24 +424,24 @@ export function Settings() {
             <Tabs.Trigger key={id} value={id}>{label}</Tabs.Trigger>
           ))}
         </Tabs.List>
-        <Tabs.Content value="channels" style={{ marginTop: 14 }}>
+        <Tabs.Content value="channels" className="tab-pane-body">
           {inventoryError && <Notice>{inventoryError}</Notice>}
           {inventory ? <Channels providers={inventory.providers} nativeModels={inventory.native_models} reload={loadInventory}
             setProviders={update => setInventory(current => current && { ...current, providers: update(current.providers) })} /> :
             !inventoryError && <div className="panel empty">正在读取通道…</div>}
         </Tabs.Content>
-        <Tabs.Content value="pricing" style={{ marginTop: 14 }}>
+        <Tabs.Content value="pricing" className="tab-pane-body">
           {(priceError || inventoryError) && <Notice>{priceError || inventoryError}</Notice>}
           {prices ? <Pricing key={model || ''} data={prices} inventory={inventory} reload={loadPrices} model={model} /> :
             !priceError && <div className="panel empty">正在读取价格…</div>}
         </Tabs.Content>
-        <Tabs.Content value="budget" style={{ marginTop: 14 }}><BudgetTab key={revision} /></Tabs.Content>
-        <Tabs.Content value="native" style={{ marginTop: 14 }}>
+        <Tabs.Content value="budget" className="tab-pane-body"><BudgetTab key={revision} /></Tabs.Content>
+        <Tabs.Content value="native" className="tab-pane-body">
           {inventoryError && <Notice>{inventoryError}</Notice>}
-          {inventory ? <section className="data-panel native-panel">
+          {inventory ? <section className="surface native-panel">
             <SectionHeader title="Vertex 模型目录" actions={<Badge>{inventory.native_models.length} 个模型</Badge>} />
-            {inventory.native_models.length ? nativeCatalog(inventory.native_models).map(group => <section key={group.title} style={{ display: 'grid', gap: 6 }}>
-              <h3 style={{ fontSize: 14.5, fontWeight: 600 }}>{group.title}</h3><p className="micro">{group.source}</p><NativeModelList models={group.models} />
+            {inventory.native_models.length ? nativeCatalog(inventory.native_models).map(group => <section key={group.title} className="native-group">
+              <h3 className="settings-group-title">{group.title}</h3><p className="micro">{group.source}</p><NativeModelList models={group.models} />
             </section>) :
               <div className="empty">暂无原生模型</div>}
           </section> : !inventoryError && <div className="panel empty">正在读取原生模型…</div>}

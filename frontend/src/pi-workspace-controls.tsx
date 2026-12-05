@@ -1,8 +1,9 @@
-import { FileEdit, FolderOpen, Plus, ShieldAlert, Terminal } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { ArrowUp, Check, ChevronRight, FileEdit, FolderOpen, Pencil, Plus, Search, ShieldAlert, Terminal } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api, message } from './api'
 import { chatHeaders } from './model-controls'
-import { Notice, SegmentedTabs, Sheet } from './ui'
+import { DiffBlock, GlassSelect, Notice, SegmentedTabs, Sheet } from './ui'
 
 export type Workspace = { name: string; path: string; instructions_file?: string | null }
 export type WorkspacePermission = 'read_only' | 'ask' | 'auto_edit'
@@ -14,14 +15,289 @@ export type EditProposal = {
 export type EditResult = { id: string; status: string; message?: string }
 export type AutoEdit = { undo_id: string; path: string; diff?: string; operation?: string; undone?: boolean; status?: string }
 
+type BrowseRoot = { name: string; path: string }
+type BrowseEntry = { name: string; path: string; is_repo: boolean }
+type BrowsePayload = {
+  path: string; name: string; parent: string | null; instructions_file?: string | null
+  roots: BrowseRoot[]; shortcuts: BrowseRoot[]; entries: BrowseEntry[]
+}
+
 const storageKey = 'prism.pi-workspaces'
+
+export function normalizeWorkspacePath(path: string): string {
+  let normalized = path.trim().replace(/[\\/]+$/, '')
+  if (/^[A-Za-z]:$/.test(normalized)) normalized += '\\'
+  if (/^[A-Za-z]:/.test(normalized)) normalized = normalized.toLowerCase()
+  return normalized
+}
 
 export function savedWorkspaces(): Workspace[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(storageKey) || '[]')
-    return Array.isArray(value) ? value.filter((item): item is Workspace =>
-      typeof item?.name === 'string' && typeof item?.path === 'string') : []
+    if (!Array.isArray(value)) return []
+    const seen = new Set<string>()
+    const items: Workspace[] = []
+    for (const item of value) {
+      if (typeof item?.name !== 'string' || typeof item?.path !== 'string') continue
+      const key = normalizeWorkspacePath(item.path)
+      if (!key || seen.has(key)) continue
+      seen.add(key)
+      items.push(item as Workspace)
+    }
+    return items
   } catch { return [] }
+}
+
+export function saveWorkspaceToStorage(workspace: Workspace): Workspace[] {
+  const key = normalizeWorkspacePath(workspace.path)
+  const next = [workspace, ...savedWorkspaces().filter(item => normalizeWorkspacePath(item.path) !== key)].slice(0, 15)
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next))
+  } catch { /* Keep the workspace active in memory for the current session. */ }
+  return next
+}
+
+export function removeWorkspaceFromStorage(path: string): Workspace[] {
+  const key = normalizeWorkspacePath(path)
+  const next = savedWorkspaces().filter(item => normalizeWorkspacePath(item.path) !== key)
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(next))
+  } catch { /* Ignore storage quota errors when removing an entry. */ }
+  return next
+}
+
+export function WorkspaceBrowserSheet({
+  gatewayKey, initialDir, onSelect, onClose,
+}: {
+  gatewayKey: string; initialDir?: string
+  onSelect: (workspace: Workspace) => void; onClose: () => void
+}) {
+  const [data, setData] = useState<BrowsePayload>()
+  const [pathInput, setPathInput] = useState(initialDir || '')
+  const [filter, setFilter] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [selecting, setSelecting] = useState(false)
+  const [error, setError] = useState('')
+  const [editingPath, setEditingPath] = useState(false)
+  const [activePath, setActivePath] = useState('')
+  const rows = useRef<HTMLDivElement>(null)
+  const [recent] = useState(() => savedWorkspaces().slice(0, 3))
+  const loadGen = useRef(0)
+  const picking = useRef(false)
+
+  async function browse(targetPath: string, allowDefaultFallback = false) {
+    const gen = ++loadGen.current
+    setLoading(true)
+    setError('')
+    try {
+      const query = targetPath ? `?path=${encodeURIComponent(targetPath)}` : ''
+      const payload = await api<BrowsePayload>(`/local/pi-workspace/browse${query}`, { headers: chatHeaders(gatewayKey) })
+      if (loadGen.current !== gen) return
+      setData(payload)
+      setPathInput(payload.path)
+      setFilter('')
+      setActivePath('')
+      setEditingPath(false)
+    } catch (reason) {
+      if (loadGen.current !== gen) return
+      if (allowDefaultFallback && targetPath) {
+        void browse('', false)
+        return
+      }
+      setError(message(reason))
+    } finally {
+      if (loadGen.current === gen) setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void browse(initialDir?.trim() || '', true)
+  }, [initialDir, gatewayKey])
+
+  async function choose(targetPath: string) {
+    const clean = targetPath.trim()
+    if (!clean || picking.current) return
+    picking.current = true
+    setSelecting(true)
+    setError('')
+    try {
+      const workspace = await api<Workspace>('/v1/agent/workspace', {
+        method: 'POST', headers: chatHeaders(gatewayKey), body: JSON.stringify({ path: clean }),
+      })
+      saveWorkspaceToStorage(workspace)
+      onSelect(workspace)
+      onClose()
+    } catch (reason) {
+      setError(message(reason))
+    } finally {
+      picking.current = false
+      setSelecting(false)
+    }
+  }
+
+  const filteredEntries = useMemo(() => {
+    if (!data) return []
+    const needle = filter.trim().toLowerCase()
+    if (!needle) return data.entries
+    return data.entries.filter(item => item.name.toLowerCase().includes(needle))
+  }, [data, filter])
+
+  const path = data?.path || pathInput
+  const separator = path.includes('\\') ? '\\' : '/'
+  const prefix = path.startsWith('\\\\') ? '\\\\' : path.startsWith('/') ? '/' : ''
+  const segments = path.slice(prefix.length).split(/[\\/]+/).filter(Boolean)
+  const targets = [...(data?.parent ? [data.parent] : []), ...filteredEntries.map(item => item.path)]
+  const controlsDisabled = loading || selecting
+
+  return (
+    <Sheet
+      className="is-browser"
+      title="选择本地工作区目录"
+      description="点击文件夹进入下一级，或直接选定任意本地项目目录。"
+      onClose={() => { if (!selecting) onClose() }}
+    >
+      <div className="folder-browser" onKeyDown={event => {
+        if (controlsDisabled || event.nativeEvent.isComposing || event.keyCode === 229) return
+        if (event.ctrlKey && event.key === 'Enter' && path) {
+          event.preventDefault()
+          void choose(path)
+          return
+        }
+        if ((event.target as Element).closest('input,textarea,[contenteditable="true"]')) return
+        if (event.key === 'Backspace' && data?.parent) {
+          event.preventDefault()
+          void browse(data.parent)
+        } else if ((event.key === 'ArrowUp' || event.key === 'ArrowDown') && targets.length) {
+          event.preventDefault()
+          const current = targets.indexOf(activePath)
+          const index = current < 0 ? (event.key === 'ArrowDown' ? 0 : targets.length - 1) :
+            Math.max(0, Math.min(targets.length - 1, current + (event.key === 'ArrowDown' ? 1 : -1)))
+          setActivePath(targets[index])
+          rows.current?.querySelectorAll<HTMLButtonElement>('.folder-browser-enter')[index]?.focus()
+        } else if ((event.key === 'ArrowRight' || event.key === 'Enter' && event.target === rows.current) && activePath) {
+          event.preventDefault()
+          void browse(activePath)
+        }
+      }}>
+        {recent.length > 0 && <div className="folder-chips folder-recent"><span className="micro">最近使用</span>
+          {recent.map(item => <button key={item.path} type="button" className="chip" title={`直接选择 ${item.path}`}
+            disabled={controlsDisabled} onClick={() => void choose(item.path)}>{item.name}</button>)}
+        </div>}
+        {data && (
+          <div className="folder-quick-paths"><div className="folder-chips" aria-label="盘符">
+            {data.roots.map(root => (
+              <button key={root.path} type="button" className="chip" disabled={loading || selecting}
+                onClick={() => void browse(root.path)}>
+                {root.name}
+              </button>
+            ))}
+            </div><div className="folder-chips" aria-label="常用位置">{data.shortcuts.map(item => (
+              <button key={item.path} type="button" className="chip" disabled={loading || selecting} title={item.path}
+                onClick={() => void browse(item.path)}>
+                {item.name}
+              </button>
+            ))}</div>
+          </div>
+        )}
+
+        {editingPath ? <form className="folder-path-bar" onSubmit={event => { event.preventDefault(); void browse(pathInput.trim()) }}>
+          <input
+            aria-label="当前路径"
+            autoFocus
+            value={pathInput}
+            disabled={loading || selecting}
+            placeholder="输入本机绝对路径，如 D:\Project"
+            onChange={event => setPathInput(event.target.value)}
+          />
+          <button type="submit" className="btn-soft-glass" disabled={loading || selecting || !pathInput.trim()}>
+            跳转
+          </button>
+        </form> : <div className="folder-path-bar">
+          <nav className="folder-breadcrumbs mono" aria-label="当前目录">
+            {prefix === '/' && <button type="button" disabled={controlsDisabled} onClick={() => void browse('/')}>/</button>}
+            {segments.map((segment, index) => {
+              const part = prefix + segments.slice(0, index + 1).join(separator)
+              const targetPath = /^[A-Za-z]:$/.test(part) ? part + separator : part
+              return <span key={targetPath}><button type="button" title={targetPath} disabled={controlsDisabled}
+                aria-current={index === segments.length - 1 ? 'location' : undefined}
+                onClick={() => void browse(targetPath)}>{segment}</button>{index < segments.length - 1 && <ChevronRight size={12} />}</span>
+            })}
+          </nav>
+          <button type="button" className="icon-button" aria-label="编辑路径" title="编辑路径" disabled={controlsDisabled}
+            onClick={() => setEditingPath(true)}><Pencil size={14} /></button>
+        </div>}
+
+        <label className="search">
+          <Search size={14} aria-hidden="true" />
+          <input
+            type="search"
+            aria-label="筛选子文件夹"
+            placeholder="筛选当前目录下的子文件夹…"
+            value={filter}
+            disabled={loading || selecting}
+            onChange={event => { setFilter(event.target.value); setActivePath('') }}
+          />
+        </label>
+
+        {error && <Notice>{error}</Notice>}
+
+        <div ref={rows} className="folder-browser-list" role="region" aria-label="目录列表" tabIndex={0}>
+          {loading && !data ? (
+            <div className="empty">正在读取本地目录…</div>
+          ) : (
+            <>
+              {data?.parent && (
+                <div className={'folder-browser-row' + (activePath === data.parent ? ' is-highlighted' : '')}>
+                  <button type="button" className="folder-browser-enter" disabled={loading || selecting}
+                    onFocus={() => setActivePath(data.parent || '')}
+                    onClick={() => void browse(data.parent || '')}>
+                    <ArrowUp size={14} aria-hidden="true" />
+                    <span>.. 返回上级</span>
+                  </button>
+                </div>
+              )}
+              {filteredEntries.length === 0 ? (
+                <div className="empty">{filter ? '没有匹配的子文件夹' : '当前目录下没有子文件夹'}</div>
+              ) : (
+                filteredEntries.map(entry => (
+                  <div className={'folder-browser-row' + (activePath === entry.path ? ' is-highlighted' : '')} key={entry.path} title={entry.path}>
+                    <button type="button" className="folder-browser-enter" disabled={loading || selecting}
+                      onFocus={() => setActivePath(entry.path)}
+                      onClick={() => void browse(entry.path)}>
+                      <FolderOpen size={14} aria-hidden="true" />
+                      <span className="folder-entry-name">{entry.name}</span>
+                      {entry.is_repo && <span className="folder-repo-tag">Git</span>}
+                      <ChevronRight size={13} className="folder-entry-chevron" aria-hidden="true" />
+                    </button>
+                    <button type="button" className="btn-ghost-glass folder-select" disabled={loading || selecting}
+                      onClick={() => void choose(entry.path)}>
+                      选择
+                    </button>
+                  </div>
+                ))
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="folder-browser-footer">
+          <div className="folder-current-path" title={data?.path || pathInput}>
+            <span className="micro">当前目录：</span>
+            <code>{data?.path || pathInput || '—'}</code>
+          </div>
+          <button
+            type="button"
+            className="btn-liquid-primary btn-sm"
+            disabled={controlsDisabled || !path}
+            onClick={() => void choose(data?.path || pathInput.trim())}
+          >
+            <Check size={14} aria-hidden="true" />
+            <span>{selecting ? '正在添加…' : '选择当前目录'}</span>
+          </button>
+        </div>
+      </div>
+    </Sheet>
+  )
 }
 
 const permOptions: readonly { value: WorkspacePermission; label: string }[] = [
@@ -35,49 +311,21 @@ export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permi
   permission: WorkspacePermission; setPermission: (permission: WorkspacePermission) => void
   gatewayKey: string; disabled: boolean
 }) {
-  const [showAdd, setShowAdd] = useState(false)
-  const [path, setPath] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const adding = useRef(false)
-  const instructions = workspaces.find(workspace => workspace.path === selected)?.instructions_file
+  const [showBrowser, setShowBrowser] = useState(false)
+  const instructions = workspaces.find(workspace => normalizeWorkspacePath(workspace.path) === normalizeWorkspacePath(selected))?.instructions_file
 
-  async function add() {
-    if (adding.current || disabled || !path.trim()) return
-    adding.current = true
-    setBusy(true)
-    setError('')
-    try {
-      const workspace = await api<Workspace>('/v1/agent/workspace', {
-        method: 'POST', headers: chatHeaders(gatewayKey), body: JSON.stringify({ path: path.trim() }),
-      })
-      try {
-        const recent = savedWorkspaces().filter(item => item.path !== workspace.path)
-        localStorage.setItem(storageKey, JSON.stringify([workspace, ...recent].slice(0, 15)))
-      } catch { /* The directory remains selected for the current page. */ }
-      onAdd(workspace)
-      setShowAdd(false)
-      setPath('')
-    } catch (reason) {
-      setError(message(reason))
-    } finally {
-      adding.current = false
-      setBusy(false)
-    }
-  }
-
-  return <div className="composer-toolbar" style={{ paddingTop: 0, borderTop: 'none', paddingBottom: 4 }}>
+  return <div className="composer-toolbar workspace-toolbar">
     <div className="composer-tools">
       <div className="model-select-wrap">
         <FolderOpen size={14} aria-hidden="true" />
-        <select className="select-glass" aria-label="工作区" disabled={disabled} value={selected} title={selected}
-          onChange={event => onSelect(event.target.value)}>
-          <option value="" disabled>选择工作区</option>
-          {workspaces.map(item => <option key={item.path} value={item.path} title={item.path}>{item.name}</option>)}
-        </select>
+        <GlassSelect ariaLabel="工作区" disabled={disabled} value={selected} placeholder="选择工作区"
+          direction="up" compact onChange={onSelect} options={workspaces.map(item => ({ value: item.path, label: item.name }))} />
       </div>
-      <button type="button" className="btn-ghost-glass" aria-label="添加工作区" title="添加工作区"
-        disabled={disabled} onClick={() => { setError(''); setShowAdd(true) }}><Plus size={15} /></button>
+      <button type="button" className="btn-ghost-glass" aria-label="选择工作区目录" title="选择工作区目录"
+        disabled={disabled} onClick={() => setShowBrowser(true)}>
+        <Plus size={15} />
+        <span>选择目录</span>
+      </button>
       {instructions && <span className="micro" title={`已加载项目规范：${instructions}`}>{instructions}</span>}
     </div>
 
@@ -90,16 +338,14 @@ export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permi
       disabled={disabled}
     />
 
-    {showAdd && <Sheet title="添加工作区" description="输入本机目录的绝对路径。目录会记在当前浏览器。" onClose={() => { if (!busy) setShowAdd(false) }}>
-      <label className="field">目录路径
-        <input value={path} disabled={busy} onChange={event => setPath(event.target.value)}
-          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void add() } }} />
-      </label>
-      {error && <Notice>{error}</Notice>}
-      <div className="actions" style={{ marginTop: 12 }}>
-        <button type="button" className="button primary" disabled={busy || !path.trim()} onClick={() => void add()}>添加并选择</button>
-      </div>
-    </Sheet>}
+    {showBrowser && (
+      <WorkspaceBrowserSheet
+        gatewayKey={gatewayKey}
+        initialDir={selected}
+        onSelect={onAdd}
+        onClose={() => setShowBrowser(false)}
+      />
+    )}
   </div>
 }
 
@@ -107,8 +353,9 @@ function classifyRisk(proposal: EditProposal): 'read' | 'write' | 'network' | 'd
   if (proposal.operation === 'delete') return 'destructive'
   if (proposal.operation === 'command') {
     const cmd = (proposal.command || '').toLowerCase()
-    if (/\b(rm|del|rmdir|remove-item|format)\b|git\s+(clean|reset\s+--hard)/.test(cmd)) return 'destructive'
-    if (/\b(curl|wget|invoke-webrequest|ssh|scp)\b/.test(cmd)) return 'network'
+    if (/\b(rm|del|erase|rmdir|rd|remove-item|format|format-volume|diskpart|shred|wipefs|unlink|truncate|drop|sudo|taskkill|stop-process)\b|git\s+(clean|reset\s+--hard|push\b[^\r\n]*--force)|\b(reg\s+delete|kill\s+-9|dd\s+.*\bof=)/.test(cmd)) return 'destructive'
+    if (/\b(curl|wget|invoke-webrequest|invoke-restmethod|iwr|irm|ssh|scp)\b/.test(cmd)) return 'network'
+    if (!/[;&|><`$\r\n]/.test(cmd) && /^(?:pwd|ls|dir|cat|type|get-content|get-childitem|git\s+(?:status|log|diff|show))\b/.test(cmd.trim())) return 'read'
     return 'write'
   }
   return 'write'
@@ -120,32 +367,35 @@ function formatCountdown(seconds: number): string {
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
-export function EditReview({ proposal, result, active, sessionId, gatewayKey, onDecision, onInspect }: {
+export function EditReview({ proposal, result, active, sessionId, gatewayKey, onDecision, onInspect, actionTarget }: {
   proposal: EditProposal; result?: EditResult; active: boolean; sessionId: string
   gatewayKey: string; onDecision: (result: EditResult) => void
-  onInspect?: (title: string, content: string, description?: string) => void
+  onInspect?: (title: string, content: string, description?: string, proposalId?: string) => void
+  actionTarget?: HTMLElement | null
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirmStep, setConfirmStep] = useState(false)
   const [remaining, setRemaining] = useState<number>(() => proposal.timeout_seconds ?? 600)
+  const deadline = useRef(proposal.timeout_seconds ? Date.now() + proposal.timeout_seconds * 1000 : null)
   const deciding = useRef(false)
   const risk = classifyRisk(proposal)
 
   useEffect(() => {
+    deadline.current = proposal.timeout_seconds ? Date.now() + proposal.timeout_seconds * 1000 : null
     setRemaining(proposal.timeout_seconds ?? 600)
   }, [proposal.id, proposal.timeout_seconds])
 
   useEffect(() => {
     if (!active || result || !proposal.timeout_seconds) return
-    const timer = window.setInterval(() => {
-      setRemaining(prev => (prev > 0 ? prev - 1 : 0))
-    }, 1000)
+    const update = () => setRemaining(Math.max(0, Math.ceil(((deadline.current ?? Date.now()) - Date.now()) / 1000)))
+    update()
+    const timer = window.setInterval(update, 250)
     return () => window.clearInterval(timer)
   }, [active, result, proposal.timeout_seconds])
 
   async function decide(approve: boolean, allowPrefix = false) {
-    if (deciding.current || !active || result) return
+    if (deciding.current || !active || result || (approve && deadline.current !== null && Date.now() >= deadline.current)) return
     if (approve && risk === 'destructive' && !confirmStep) {
       setConfirmStep(true)
       return
@@ -169,6 +419,8 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
 
   const deleting = proposal.operation === 'delete'
   const command = proposal.operation === 'command'
+  const inspection = proposal.diff || proposal.command || (deleting ? proposal.path : '')
+  const inspectTitle = proposal.diff ? 'Diff 审阅' : command ? '命令审阅' : '删除审阅'
   const pendingTitle = command ? '等待命令执行审批' : deleting ? '等待删除文件审批' : proposal.operation === 'create' ? '等待新建文件审批' : '等待修改文件审批'
   const labels: Record<string, string> = {
     applied: '已写入', recycled: '已移到回收站', rejected: '已拒绝', expired: '审批已过期',
@@ -181,15 +433,15 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
     const badStatus = result?.status === 'rejected' || result?.status === 'failed' || result?.status === 'conflict'
     return <div className="micro-pill-wrap">
       <div className="tool-pill">
-        <span className="tool-pill-trigger" style={{ cursor: 'default' }}>
+        <span className="tool-pill-trigger is-static">
           <span className={'tool-state-dot' + (badStatus ? ' is-danger' : okStatus ? '' : ' is-warn')} />
           <span>{label} · {proposal.path || proposal.command}</span>
         </span>
-        {proposal.diff && onInspect && (
+        {inspection && onInspect && (
           <div className="tool-pill-actions">
             <button type="button" className="btn-ghost-glass"
-              onClick={() => onInspect(`Diff 审阅 · ${proposal.path || '修改'}`, proposal.diff || '', proposal.workspace)}>
-              查看 Diff
+              onClick={() => onInspect(`${inspectTitle} · ${proposal.path || '操作'}`, inspection, proposal.workspace, proposal.id)}>
+              查看详情
             </button>
           </div>
         )}
@@ -198,54 +450,64 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
     </div>
   }
 
-  const urgent = remaining <= 30
+  const expired = Boolean(proposal.timeout_seconds) && remaining === 0
+  const urgent = Boolean(proposal.timeout_seconds) && !expired && remaining <= 30
   const dotCls = risk === 'destructive' ? 'bad' : 'warn'
-
-  return <div className={'glass-island glass-specular approval-card' + (urgent ? ' is-flowing' : '')} data-risk={risk}>
-    <div className="approval-head">
-      <div className="approval-title">
-        {risk === 'destructive' ? <ShieldAlert size={15} className="bad" /> : command ? <Terminal size={15} /> : <FileEdit size={15} />}
-        <span className={'live-dot ' + dotCls} />
-        <span>{busy ? '正在处理审批…' : pendingTitle}</span>
-      </div>
-      <div className="approval-meta">
-        <span>{proposal.workspace}</span>
-        {proposal.diff && onInspect && (
-          <button type="button" className="btn-ghost-glass"
-            onClick={() => onInspect(`Diff 审阅 · ${proposal.path || '变更'}`, proposal.diff || '', proposal.workspace)}>
-            抽屉查看
-          </button>
-        )}
-        {proposal.timeout_seconds && (
-          <span className={'tabular approval-timer' + (urgent ? ' is-urgent' : '')}>{formatCountdown(remaining)}</span>
-        )}
-      </div>
-    </div>
-
-    {deleting
-      ? <div className="approval-cmd">{proposal.path} · {proposal.size ?? 0} 字节（批准后移到系统回收站）</div>
-      : <div className="approval-cmd">{command ? proposal.command : proposal.diff}</div>}
-
-    {command && <div className="micro">命令在本机以代理进程的权限运行。{risk === 'destructive' ? '检测到破坏性命令，已降级允许按钮并需二次确认。' : ''}</div>}
+  const countdown = proposal.timeout_seconds ? <span className={'tabular approval-timer' + (urgent ? ' is-countdown-urgent' : '')}>{formatCountdown(remaining)}</span> : null
+  const title = expired ? '审批已超时' : busy ? '正在处理审批…' : pendingTitle
+  const openDiff = () => onInspect?.(`${inspectTitle} · ${proposal.path || '操作'}`, inspection || '', proposal.workspace, proposal.id)
+  const diff = proposal.diff?.split(/\r?\n/) ?? []
+  const actions = <>
     {error && <Notice>{error}</Notice>}
-
     <div className="approval-actions">
-      <button
-        type="button"
-        disabled={busy}
-        className={risk === 'destructive' ? 'btn-soft-glass' : 'btn-liquid-primary btn-sm'}
-        style={confirmStep ? { borderColor: 'var(--status-danger)', color: 'var(--status-danger)' } : undefined}
-        onClick={() => void decide(true)}
-      >
+      <button type="button" disabled={busy || expired}
+        className={confirmStep ? 'button danger-filled' : 'btn-soft-glass'}
+        onClick={() => void decide(true)}>
         {confirmStep ? '确认执行高危操作' : command ? '仅本次允许' : deleting ? '允许移到回收站' : '批准写入'}
       </button>
+      {confirmStep && <button type="button" className="btn-ghost-glass" disabled={busy} onClick={() => setConfirmStep(false)}>取消确认</button>}
       {command && proposal.suggested_prefix && risk !== 'destructive' && (
-        <button type="button" className="btn-soft-glass" disabled={busy} onClick={() => void decide(true, true)}>
+        <button type="button" className="btn-soft-glass" disabled={busy || expired} onClick={() => void decide(true, true)}>
           本会话允许 {proposal.suggested_prefix}
         </button>
       )}
       <button type="button" className="btn-soft-glass btn-danger" disabled={busy} onClick={() => void decide(false)}>拒绝</button>
     </div>
+  </>
+  const stateClass = 'approval-card' + (urgent ? ' is-urgent' : '')
+  const riskLabel = { read: '只读', write: '写入', network: '网络访问', destructive: '破坏性操作' }[risk]
+  return <div className={'glass-island glass-specular ' + stateClass} data-risk={risk}>
+    <div className="approval-head">
+      <div className="approval-title">
+        {risk === 'destructive' ? <ShieldAlert size={15} className="bad" /> : command ? <Terminal size={15} /> : <FileEdit size={15} />}
+        <span className={'live-dot ' + dotCls} />
+        <span>{title}</span>
+      </div>
+      <div className="approval-meta">
+        <span>{proposal.workspace}</span>
+        {inspection && onInspect && (
+          <button type="button" className="btn-ghost-glass"
+            onClick={openDiff}>
+            抽屉查看
+          </button>
+        )}
+        {countdown}
+      </div>
+    </div>
+
+    {deleting
+      ? <div className="approval-cmd">{proposal.path} · {proposal.size ?? 0} 字节（批准后移到系统回收站）</div>
+      : command ? <div className="approval-cmd">{proposal.command}</div> : diff.length > 0 && <>
+        <DiffBlock content={diff.slice(0, 12).join('\n')} />
+        {diff.length > 12 && onInspect && <button type="button" className="btn-ghost-glass" onClick={openDiff}>
+          展开抽屉查看全部（共 {diff.length} 行）
+        </button>}
+      </>}
+
+    {command && <div className="micro">命令在本机以代理进程的权限运行。{risk === 'destructive' ? '检测到破坏性命令，已降级允许按钮并需二次确认。' : ''}</div>}
+    {actionTarget ? createPortal(<div className={stateClass} data-risk={risk}>
+      <div className="approval-head"><strong>{title} · {riskLabel}</strong>{countdown}</div>{actions}
+    </div>, actionTarget) : actions}
   </div>
 }
 
@@ -274,7 +536,7 @@ export function AutoEditReview({ edit, sessionId, gatewayKey, active, onUndo, on
 
   return <div className="micro-pill-wrap">
     <div className="tool-pill">
-      <span className="tool-pill-trigger" style={{ cursor: 'default' }}>
+      <span className="tool-pill-trigger is-static">
         <span className={'tool-state-dot' + (isUndone ? ' is-warn' : '')} />
         <span>{isUndone ? '已撤销' : 'edit'} {edit.path}（{isUndone ? '快照已还原' : '已自动写入'}）</span>
       </span>

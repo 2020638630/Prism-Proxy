@@ -22,7 +22,7 @@ const navOptions: readonly { value: NavPath; label: string }[] = [
   { value: '/model-settings', label: '模型与服务' },
 ]
 
-function resolveRoute(loc: Location): NavPath {
+function resolveRoute(loc: Pick<Location, 'pathname' | 'search'>): NavPath {
   const pathname = loc.pathname === '/settings' ? '/model-settings' : loc.pathname
   const tab = new URLSearchParams(loc.search).get('tab')
   if (pathname === '/model-settings' && tab === 'chat') return chatPath
@@ -79,7 +79,9 @@ function useColabHealth() {
 }
 
 export function App() {
-  const [route, setRoute] = useState<NavPath>(() => resolveRoute(window.location))
+  const [locationKey, setLocationKey] = useState(() => window.location.pathname + window.location.search)
+  const currentUrl = new URL(locationKey, window.location.origin)
+  const route = resolveRoute(currentUrl)
   const [railOpen, setRailOpen] = useState(() => {
     if (typeof window !== 'undefined' && window.innerWidth <= 1080) return false
     return localStorage.getItem('prism-console.collapsed') !== 'true'
@@ -96,27 +98,25 @@ export function App() {
   const appearanceRef = useRef<HTMLDivElement>(null)
   const colab = useColabHealth()
 
-  const navigate = useCallback((nextPath: NavPath) => {
+  const navigate = useCallback((nextPath: string) => {
     if (window.location.pathname + window.location.search !== nextPath) {
       window.history.pushState(null, '', nextPath)
     }
-    setRoute(nextPath)
+    setLocationKey(nextPath)
   }, [])
 
   useEffect(() => {
-    const onPopState = () => setRoute(resolveRoute(window.location))
+    const onPopState = () => setLocationKey(window.location.pathname + window.location.search)
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
   /* Auto-collapse session rail cleanly when window narrows to <= 1080px */
   useEffect(() => {
-    const onResize = () => {
-      if (window.innerWidth <= 1080) setRailOpen(false)
-      else setRailOpen(manualRailOpen)
-    }
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
+    const media = window.matchMedia('(max-width: 1080px)')
+    const onResize = () => setRailOpen(media.matches ? false : manualRailOpen)
+    media.addEventListener('change', onResize)
+    return () => media.removeEventListener('change', onResize)
   }, [manualRailOpen])
 
   /* Apply theme & high-contrast to <html> cleanly */
@@ -134,19 +134,19 @@ export function App() {
 
   /* Pointer radial specular highlight across glass surfaces */
   useEffect(() => {
+    let raf = 0
     const onPointerMove = (event: PointerEvent) => {
-      const elements = document.elementsFromPoint(event.clientX, event.clientY)
-      for (const el of elements) {
-        if (el instanceof HTMLElement && el.classList.contains('glass-specular')) {
-          const rect = el.getBoundingClientRect()
-          el.style.setProperty('--mx', `${event.clientX - rect.left}px`)
-          el.style.setProperty('--my', `${event.clientY - rect.top}px`)
-          break
-        }
-      }
+      cancelAnimationFrame(raf)
+      const target = event.target instanceof Element ? event.target.closest<HTMLElement>('.glass-specular') : null
+      if (!target) return
+      raf = requestAnimationFrame(() => {
+        const rect = target.getBoundingClientRect()
+        target.style.setProperty('--mx', `${event.clientX - rect.left}px`)
+        target.style.setProperty('--my', `${event.clientY - rect.top}px`)
+      })
     }
     document.addEventListener('pointermove', onPointerMove)
-    return () => document.removeEventListener('pointermove', onPointerMove)
+    return () => { cancelAnimationFrame(raf); document.removeEventListener('pointermove', onPointerMove) }
   }, [])
 
   /* Dismiss Appearance popover on outside click / Esc */
@@ -196,6 +196,32 @@ export function App() {
     }
   }
 
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (!event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return
+      const key = event.key.toLowerCase()
+      const dialog = document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="alertdialog"]')
+      if (!event.shiftKey && /^[1-4]$/.test(key) && !dialog) {
+        event.preventDefault()
+        navigate(navOptions[Number(key) - 1].value)
+        return
+      }
+      if (route !== chatPath) return
+      if (!event.shiftKey && key === 'b' && !dialog) {
+        event.preventDefault()
+        toggleRail()
+        return
+      }
+      const action = event.shiftKey ? key === 'o' ? 'workspace' : undefined : { n: 'new', k: 'models', '.': 'stop' }[key]
+      if (action && (!dialog || action === 'stop')) {
+        event.preventDefault()
+        window.dispatchEvent(new CustomEvent('prism:shortcut', { detail: action }))
+      }
+    }
+    window.addEventListener('keydown', keydown)
+    return () => window.removeEventListener('keydown', keydown)
+  }, [navigate, route, railOpen])
+
   const port = location.port || (location.protocol === 'https:' ? '443' : '80')
   const gpuTone = colab.error ? 'bad' : phaseTone(colab.health)
   const gpuLabel = colab.error || phaseLabel(colab.health)
@@ -208,19 +234,7 @@ export function App() {
 
     <div className="app-shell">
       <header className="top-bar" data-tauri-drag-region>
-        <div className="top-bar-left">
-          {route === chatPath && (
-            <button
-              type="button"
-              className="btn-ghost-glass"
-              onClick={toggleRail}
-              aria-label={railOpen ? '折叠会话侧栏' : '展开会话侧栏'}
-              aria-expanded={railOpen}
-            >
-              {railOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
-              <span>会话栏</span>
-            </button>
-          )}
+        <div className="top-bar-left" data-tauri-drag-region>
           <a
             href="/dashboard"
             className="brand-mark"
@@ -231,9 +245,14 @@ export function App() {
             <span>Prism</span>
             <span className={'live-dot ' + (gateway === true ? 'good' : gateway === false ? 'bad' : '')} />
           </a>
+          <button type="button" className={'icon-button rail-toggle' + (route === chatPath ? '' : ' is-spacer')}
+            onClick={toggleRail} title="切换会话栏 (Ctrl+B)" tabIndex={route === chatPath ? 0 : -1}
+            aria-hidden={route !== chatPath} aria-label={railOpen ? '折叠会话侧栏' : '展开会话侧栏'} aria-expanded={railOpen}>
+            {railOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+          </button>
         </div>
 
-        <div className="top-bar-center">
+        <div className="top-bar-center" data-tauri-drag-region>
           <nav className="glass-island glass-specular top-nav-capsule" aria-label="主导航">
             <SegmentedTabs
               ariaLabel="控制台模块"
@@ -244,7 +263,7 @@ export function App() {
           </nav>
         </div>
 
-        <div className="top-bar-right" ref={appearanceRef}>
+        <div className="top-bar-right" ref={appearanceRef} data-tauri-drag-region>
           <button
             type="button"
             className="gpu-quick-pill"
@@ -252,7 +271,7 @@ export function App() {
             title={gpuLabel}
           >
             <span className={'live-dot ' + gpuTone} />
-            <span className="tabular">{colab.health?.gpu || 'Colab'} · {colab.health?.phase === 'ready' ? '在线' : gpuLabel}</span>
+            <span>{colab.health?.gpu || 'Colab'} · {colab.health?.phase === 'ready' ? '在线' : gpuLabel}</span>
           </button>
 
           <button
@@ -299,7 +318,7 @@ export function App() {
         <Suspense fallback={<div className="scroll-module"><div className="panel empty">正在加载控制台…</div></div>}>
           {route === '/studio' ? <Studio colab={colab} /> :
             route === chatPath ? <Chat railOpen={railOpen} onToggleRail={toggleRail} /> :
-              route === '/model-settings' ? <Settings /> : <Dashboard />}
+              route === '/model-settings' ? <Settings search={currentUrl.search} onNavigate={navigate} /> : <Dashboard onNavigate={navigate} />}
         </Suspense>
       </main>
     </div>

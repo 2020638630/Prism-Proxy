@@ -3,14 +3,16 @@
 from contextlib import contextmanager
 import json
 import logging
+from hashlib import sha256
 from math import inf, nextafter
 import os
 from pathlib import Path
 import re
-import stat
 from threading import RLock
 from time import time
 from uuid import UUID, uuid4
+
+from local_paths import is_plain_file, pin_directory
 
 _LOG = logging.getLogger(__name__)
 _MAX_JOURNAL = 64 * 1024 * 1024
@@ -29,6 +31,19 @@ def _uuid(value):
         return str(UUID(str(value)))
     except (TypeError, ValueError) as error:
         raise ValueError("会话或撤销标识无效。") from error
+
+
+def _archive_version(info):
+    """Identify the exact file metadata observed by the confirmation list."""
+    fields = (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+    return sha256(repr(fields).encode("ascii")).hexdigest()
 
 
 def _text(content):
@@ -133,7 +148,9 @@ def _turns(records):
                 turns.append(
                     {
                         "user": ui.get("user", content),
+                        "user_at": record.get("at"),
                         "reply": "",
+                        "reply_at": None,
                         "model": ui.get("model", model),
                         "thinking": "",
                         "tools": [],
@@ -182,6 +199,7 @@ def _turns(records):
                     turns[-1]["reply"] = (
                         f"{previous}\n\n{content}" if previous else content
                     )
+                    turns[-1]["reply_at"] = record.get("at")
                 for call in message.get("tool_calls") or []:
                     calls[call.get("id")] = (call.get("function") or {}).get(
                         "name", "tool"
@@ -219,7 +237,7 @@ class AgentSessionStore:
     """The single-process console serializes each session's chat, compact, and undo."""
 
     def __init__(self, root):
-        self.root = Path(root).resolve()
+        self.root = Path(root).absolute()
         self._lock = RLock()
         self._active = set()
         self._last_timestamp = 0.0
@@ -227,23 +245,30 @@ class AgentSessionStore:
     def _path(self, session_id):
         return self.root / (_uuid(session_id) + ".jsonl")
 
-    def _archived(self, path):
-        return self.root / "archived" / path.name
-
     @staticmethod
-    def _read(path, *, allow_missing=False):
+    def _read(path, *, allow_missing=False, directory=None, expected=None):
         try:
-            info = path.lstat()
+            info = directory.stat(path.name) if directory is not None else path.lstat()
         except FileNotFoundError as error:
             if allow_missing:
                 return [], 0
             raise KeyError("会话不存在。") from error
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_JOURNAL:
+        if not is_plain_file(info) or info.st_size > _MAX_JOURNAL:
             raise ValueError("会话记录不可读取或已超过大小上限。")
+        if expected is not None and _archive_version(info) != _archive_version(
+            expected
+        ):
+            raise ValueError("会话记录已被替换。")
         rows = []
         boundary = 0
-        with os.fdopen(os.open(path, os.O_RDONLY | _NOFOLLOW | _BINARY), "rb") as file:
-            if not os.path.samestat(info, os.fstat(file.fileno())):
+        fd = (
+            directory.open_read(path.name)
+            if directory is not None
+            else os.open(path, os.O_RDONLY | _NOFOLLOW | _BINARY)
+        )
+        with os.fdopen(fd, "rb") as file:
+            opened = os.fstat(file.fileno())
+            if not is_plain_file(opened) or not os.path.samestat(info, opened):
                 raise ValueError("会话记录已被替换。")
             while line := file.readline(_MAX_JOURNAL + 1 - boundary):
                 if boundary + len(line) > _MAX_JOURNAL:
@@ -267,7 +292,7 @@ class AgentSessionStore:
             raise KeyError("会话不存在。")
         return rows, boundary
 
-    def _append(self, path, boundary, kind, /, **fields):
+    def _append(self, path, boundary, kind, /, *, directory=None, **fields):
         self._last_timestamp = max(time(), nextafter(self._last_timestamp, inf))
         line = (
             json.dumps(
@@ -281,20 +306,25 @@ class AgentSessionStore:
         if boundary + len(line) > _MAX_JOURNAL:
             raise ValueError("会话记录已超过大小上限，请新建会话。")
         try:
-            info = path.lstat()
+            info = directory.stat(path.name) if directory is not None else path.lstat()
         except FileNotFoundError:
             info = None
         if (
             info is None
             and boundary
             or info is not None
-            and (not stat.S_ISREG(info.st_mode) or info.st_size < boundary)
+            and (not is_plain_file(info) or info.st_size < boundary)
         ):
             raise ValueError("会话记录已被替换或删减。")
         flags = os.O_WRONLY | _NOFOLLOW | _BINARY
         if info is None:
             flags |= os.O_EXCL | os.O_CREAT
-        with os.fdopen(os.open(path, flags, 0o600), "wb") as file:
+        fd = (
+            directory.open_write(path.name, exclusive=info is None)
+            if directory is not None
+            else os.open(path, flags, 0o600)
+        )
+        with os.fdopen(fd, "wb") as file:
             if info is not None and not os.path.samestat(info, os.fstat(file.fileno())):
                 raise ValueError("会话记录已被替换。")
             # Remove an incomplete tail left by an interrupted write before appending.
@@ -324,11 +354,15 @@ class AgentSessionStore:
         workspace = str(Path(workspace).resolve(strict=True)) if workspace else None
         if permission not in _PERMISSIONS:
             raise ValueError("工作区权限无效。")
-        with self._lock:
-            self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.path.lexists(self._archived(path)):
+        with self._lock, pin_directory(self.root, create=True) as root:
+            try:
+                with root.child("archived") as archived:
+                    archived.stat(path.name)
+            except FileNotFoundError:
+                pass
+            else:
                 raise ValueError("此会话已归档，请选择其他会话。")
-            rows, boundary = self._read(path, allow_missing=True)
+            rows, boundary = self._read(path, allow_missing=True, directory=root)
             meta = _metadata(rows)
             if meta and meta["workspace"] != workspace:
                 raise ValueError("此会话的工作区已绑定，请新建会话切换工作区。")
@@ -342,8 +376,8 @@ class AgentSessionStore:
                     last_prompt_tokens=0,
                 )
             if any(meta.get(key) != value for key, value in fields.items()):
-                self._append(path, boundary, "meta", meta=fields)
-                rows, _ = self._read(path)
+                self._append(path, boundary, "meta", meta=fields, directory=root)
+                rows, _ = self._read(path, directory=root)
                 meta = _metadata(rows)
             return meta
 
@@ -420,18 +454,147 @@ class AgentSessionStore:
             reverse=True,
         )[:limit]
 
+    @contextmanager
+    def _open_archived_dir(self):
+        try:
+            with pin_directory(self.root) as root, root.child("archived") as folder:
+                yield folder
+        except NotADirectoryError as error:
+            raise ValueError("会话归档目录无效。") from error
+
     def delete(self, session_id):
         path = self._path(session_id)
-        with self.turn(session_id), self._lock:
-            self._read(path)
-            target = self._archived(path)
-            target.parent.mkdir(mode=0o700, exist_ok=True)
-            if target.parent.resolve(strict=True) != target.parent or os.path.lexists(
-                target
-            ):
-                raise ValueError("会话归档位置无效。")
-            os.replace(path, target)
+        with self.turn(session_id), self._lock, pin_directory(self.root) as root:
+            try:
+                info = root.stat(path.name)
+            except FileNotFoundError as error:
+                raise KeyError("会话不存在。") from error
+            self._read(path, directory=root, expected=info)
+            root.mkdir("archived")
+            try:
+                with root.child("archived") as folder:
+                    root.move_file(path.name, folder, expected=info)
+            except NotADirectoryError as error:
+                raise ValueError("会话归档目录无效。") from error
         return {"status": "archived"}
+
+    def list_archived_sessions(self, limit=100):
+        with self._lock:
+            try:
+                with self._open_archived_dir() as folder:
+                    summaries = self._read_archived_summaries(folder)
+            except FileNotFoundError:
+                return []
+        return sorted(
+            summaries,
+            key=lambda meta: (
+                meta.get("archived_at", 0),
+                meta["updated_at"],
+                meta["session_id"],
+            ),
+            reverse=True,
+        )[:limit]
+
+    def _read_archived_summaries(self, folder):
+        summaries = []
+        for name in folder.iter_names():
+            path = folder.path / name
+            if path.suffix != ".jsonl":
+                continue
+            try:
+                if _uuid(path.stem) != path.stem:
+                    continue
+                info = folder.stat(name)
+                rows, _ = self._read(path, directory=folder, expected=info)
+                version = _archive_version(info)
+                if _archive_version(folder.stat(name)) != version:
+                    continue
+            except (OSError, ValueError, KeyError):
+                _LOG.warning("Skipping unreadable archived Agent session %s", path.stem)
+                continue
+            summaries.append(
+                {
+                    **_metadata(rows),
+                    "archived_at": info.st_mtime,
+                    "archive_version": version,
+                }
+            )
+        return summaries
+
+    def restore(self, session_id):
+        identifier = _uuid(session_id)
+        target = self._path(identifier)
+        with self.turn(identifier), self._lock, pin_directory(self.root) as root:
+            try:
+                with root.child("archived") as folder:
+                    info = folder.stat(target.name)
+                    self._read(
+                        folder.path / target.name, directory=folder, expected=info
+                    )
+                    folder.move_file(target.name, root, expected=info)
+            except FileNotFoundError as error:
+                raise KeyError("已归档会话不存在。") from error
+            except (NotADirectoryError, FileExistsError) as error:
+                raise ValueError("会话归档位置无效或已存在同 ID 记录。") from error
+        return {"status": "restored", "session_id": identifier}
+
+    def purge_archived(self, session_id):
+        identifier = _uuid(session_id)
+        name = self._path(identifier).name
+        with self.turn(identifier), self._lock:
+            try:
+                with self._open_archived_dir() as folder:
+                    info = folder.stat(name)
+                    if not is_plain_file(info):
+                        raise ValueError("已归档会话文件无效。")
+                    folder.unlink(name, expected=info)
+            except FileNotFoundError as error:
+                raise KeyError("已归档会话不存在。") from error
+        return {"status": "purged", "session_id": identifier}
+
+    def purge_all_archived(self, targets):
+        """Permanently delete only the exact records selected for confirmation."""
+        requested = {}
+        for session_id, version in targets:
+            identifier = _uuid(session_id)
+            if identifier in requested:
+                raise ValueError("同一归档会话不能重复选择。")
+            requested[identifier] = version
+        if not 1 <= len(requested) <= 100:
+            raise ValueError("每次请选择 1 至 100 条已归档会话。")
+        conflict = "部分归档会话在确认期间已变更，请刷新列表后重新确认。"
+
+        with self._lock:
+            if requested.keys() & self._active:
+                raise ValueError(conflict)
+            try:
+                with self._open_archived_dir() as folder:
+                    confirmed = []
+                    for identifier, version in requested.items():
+                        name = identifier + ".jsonl"
+                        info = folder.stat(name)
+                        if not is_plain_file(info) or _archive_version(info) != version:
+                            raise ValueError(conflict)
+                        confirmed.append((identifier, name, info))
+
+                    # Validate the entire confirmation before deleting any record.
+                    failed = []
+                    for identifier, name, info in confirmed:
+                        try:
+                            folder.unlink(name, expected=info)
+                        except (OSError, ValueError):
+                            _LOG.warning(
+                                "Could not purge confirmed archived Agent session %s",
+                                identifier,
+                            )
+                            failed.append(identifier)
+            except FileNotFoundError as error:
+                raise ValueError(conflict) from error
+
+        purged = len(confirmed) - len(failed)
+        if failed:
+            return {"status": "partial", "purged": purged, "failed": failed}
+        return {"status": "purged", "purged": purged}
 
     def compact_source(self, session_id):
         with self._lock:

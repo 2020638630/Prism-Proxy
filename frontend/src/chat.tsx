@@ -1,23 +1,107 @@
-import { useEffect, useRef, useState } from 'react'
-import { Archive, ArrowUp, FileText, KeyRound, Layers, MessageSquare, Minimize2, Paperclip, Plus, SlidersHorizontal, Square, X } from 'lucide-react'
+import * as AlertDialog from '@radix-ui/react-alert-dialog'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Archive, ArrowUp, Check, ChevronDown, ChevronRight, Code2, Copy, Eye, FileText, FolderOpen, FolderPlus, MessageSquare, Minimize2, Paperclip, Plus, RotateCcw, SlidersHorizontal, Square, Trash2, X } from 'lucide-react'
 import { APIError, api, message, modelColor } from './api'
 import { attachmentAccept, attachmentContent, attachmentLimit, readAttachment, type ChatAttachment } from './chat-attachments'
+import { MarkdownMessage, SandboxPreview } from './markdown-view'
+import { MermaidDiagram } from './mermaid-view'
 import { type Inventory, modelPlatforms } from './model-catalog'
-import { chatHeaders, GatewayKey } from './model-controls'
-import { AutoEditReview, EditReview, savedWorkspaces, WorkspaceControls, type AutoEdit, type EditProposal, type EditResult, type Workspace, type WorkspacePermission } from './pi-workspace-controls'
-import { DiffBlock, Notice, Sheet } from './ui'
+import { chatHeaders, GatewayKey, ModelCombobox } from './model-controls'
+import {
+  AutoEditReview, EditReview, WorkspaceBrowserSheet, WorkspaceControls,
+  normalizeWorkspacePath, removeWorkspaceFromStorage, saveWorkspaceToStorage, savedWorkspaces,
+  type AutoEdit, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
+} from './pi-workspace-controls'
+import { DiffBlock, GlassSelect, Notice, Sheet, usePopoverDismiss } from './ui'
 
 type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string }
-type Turn = { user: string; reply: string; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
+type Turn = { user: string; user_at?: number; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
 type ChatMode = 'chat' | 'pi' | 'workspace'
-type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission }
+type ArchivedSessionSummary = AgentSessionSummary & { archive_version: string }
+type ArchivedPurgeTarget = Pick<ArchivedSessionSummary, 'session_id' | 'archive_version'>
+
+type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission; updated_at?: number; created_at?: number; archived_at?: number }
 type AgentSession = AgentSessionSummary & { turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
 type AgentUsage = { prompt_tokens?: number; estimated_context_tokens?: number }
-type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_thinking?: string; pi_usage?: AgentUsage }
+type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
 
 const agentSessionKey = 'prism.pi-session'
 const effortLabels: Record<string, string> = { low: '低', medium: '中', high: '高', max: '最高' }
+const modeLabels: Record<ChatMode, string> = { pi: '普通对话', workspace: '项目工作区', chat: '临时直连' }
+const suggestions = ['总结代码架构亮点', '生成一个单页 HTML 数据看板', '帮我排查终端报错']
+const permissionLabels: Record<WorkspacePermission, string> = { read_only: '只读', ask: '询问', auto_edit: '自动' }
 const editOutcomeLabels: Record<string, string> = { applied: '用户已批准并写入', recycled: '用户已批准移到回收站', rejected: '用户已拒绝' }
+
+function formatRelativeTime(seconds?: number) {
+  if (!seconds || !Number.isFinite(seconds)) return ''
+  const minutes = Math.floor(Math.max(0, Date.now() / 1000 - seconds) / 60)
+  if (minutes < 1) return '刚刚'
+  if (minutes < 60) return `${minutes} 分钟前`
+  if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`
+  return `${Math.floor(minutes / 1440)} 天前`
+}
+
+function formatMessageTime(seconds?: number): { short: string; full: string } {
+  if (!seconds || !Number.isFinite(seconds)) return { short: '', full: '' }
+  const d = new Date(seconds * 1000)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const hhmm = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const md = `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+  const now = new Date()
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()
+  return {
+    short: sameDay ? hhmm : `${md} ${hhmm}`,
+    full: `${d.getFullYear()}-${md} ${hhmm}:${pad(d.getSeconds())}`,
+  }
+}
+
+function ReplyFooter({ content, timestamp }: { content: string; timestamp?: number }) {
+  const [copied, setCopied] = useState(false)
+  const time = formatMessageTime(timestamp)
+  function copyReply() {
+    if (!content) return
+    void navigator.clipboard?.writeText(content).then(() => {
+      setCopied(true)
+      window.setTimeout(() => setCopied(false), 1500)
+    }, () => undefined)
+  }
+  return (
+    <div className="msg-reply-footer">
+      {time.short && <span className="tabular msg-reply-time" title={time.full}>{time.short}</span>}
+      <button
+        type="button"
+        className={'icon-button msg-copy-btn' + (copied ? ' is-copied' : '')}
+        aria-label={copied ? '已复制回复' : '复制回复'}
+        title={copied ? '已复制' : '复制回复'}
+        onClick={copyReply}
+      >
+        {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+      </button>
+    </div>
+  )
+}
+
+function groupRecent(sessions: AgentSessionSummary[]) {
+  const start = new Date()
+  start.setHours(0, 0, 0, 0)
+  const yesterday = new Date(start)
+  yesterday.setDate(start.getDate() - 1)
+  const week = new Date(start)
+  week.setDate(start.getDate() - 6)
+  const grouped = ['今天', '昨天', '7 天内', '更早'].map(label => ({ label, items: [] as AgentSessionSummary[] }))
+  for (const item of sessions) {
+    const date = (item.updated_at ?? item.created_at ?? 0) * 1000
+    grouped[date >= +start ? 0 : date >= +yesterday ? 1 : date >= +week ? 2 : 3].items.push(item)
+  }
+  return grouped.filter(group => group.items.length)
+}
+
+function middleEllipsis(text: string, max: number) {
+  const left = Math.floor((max - 1) / 2)
+  return text.length <= max ? text : text.slice(0, left) + '…' + text.slice(-(max - 1 - left))
+}
+
+type ArchiveTicket = { session: AgentSessionSummary; timer: number; key: string; blankId?: string; restore?: () => void }
 
 function Attachments({ files, remove }: { files?: ChatAttachment[]; remove?: (id: string) => void }) {
   if (!files?.length) return null
@@ -32,20 +116,29 @@ function Attachments({ files, remove }: { files?: ChatAttachment[]; remove?: (id
 
 function ToolRuns({ tools, onInspect }: { tools?: ToolRun[]; onInspect: (title: string, content: string) => void }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const [showAll, setShowAll] = useState(false)
   if (!tools?.length) return null
   const labels: Record<string, string> = { running: '执行中', ok: '完成', rejected: '已拒绝', error: '失败' }
+  const summarize = tools.length > 3 && tools.every(tool => tool.status !== 'running')
+  const ok = tools.filter(tool => tool.status === 'ok').length
+  const failed = tools.filter(tool => tool.status === 'error' || tool.status === 'rejected').length
   return <div className="tool-stack">
-    {tools.map((tool, index) => {
+    {summarize && <button type="button" className="tool-pill tool-summary" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>
+      <ChevronRight size={13} className={showAll ? 'is-turned' : ''} />
+      执行了 {tools.length} 个步骤 · {ok} 完成{failed > 0 && ` · ${failed} 失败`}
+    </button>}
+    {(!summarize || showAll) && tools.map((tool, index) => {
       const id = tool.call_id ?? String(index)
       const target = tool.path || tool.command || ''
-      const summary = `${tool.name}${target ? ` · ${target}` : ''} · ${labels[tool.status] ?? tool.status}${tool.reason ? ` · ${tool.reason}` : ''}`
+      const summary = [tool.name, middleEllipsis(target, 42), tool.reason].filter(Boolean).join(' · ')
       const open = Boolean(expanded[id])
       return <div className="micro-pill-wrap" key={id}>
-        <div className={'tool-pill' + (tool.status === 'running' ? ' is-flowing' : '')}>
+        <div className={'tool-pill' + (tool.status === 'running' ? ' is-working' : '')}>
           <button type="button" className="tool-pill-trigger"
+            aria-expanded={tool.preview ? open : undefined} title={[tool.name, target, tool.reason].filter(Boolean).join(' · ')}
             onClick={() => { if (tool.preview) setExpanded(prev => ({ ...prev, [id]: !open })) }}>
             <span className={'tool-state-dot ' + (tool.status === 'running' ? 'running' : tool.status === 'error' ? 'error' : tool.status === 'rejected' ? 'rejected' : '')} />
-            <span>{summary}</span>
+            <span className="tool-summary-text">{summary}</span>
           </button>
           {tool.preview && (
             <div className="tool-pill-actions">
@@ -54,6 +147,7 @@ function ToolRuns({ tools, onInspect }: { tools?: ToolRun[]; onInspect: (title: 
               </button>
             </div>
           )}
+          <span className="tool-state-badge" data-status={tool.status}>{labels[tool.status] ?? tool.status}</span>
         </div>
         {tool.preview && open && <div className="micro-pill-body">{tool.preview}</div>}
       </div>
@@ -61,14 +155,24 @@ function ToolRuns({ tools, onInspect }: { tools?: ToolRun[]; onInspect: (title: 
   </div>
 }
 
-function ThinkingPill({ thinking }: { thinking?: string }) {
+function ThinkingPill({ thinking, streaming }: { thinking?: string; streaming: boolean }) {
   const [open, setOpen] = useState(false)
-  if (!thinking) return null
+  const [seconds, setSeconds] = useState<number>()
+  useEffect(() => {
+    if (!streaming) return
+    const started = Date.now()
+    setSeconds(0)
+    const tick = window.setInterval(() => setSeconds(Math.floor((Date.now() - started) / 1000)), 1000)
+    return () => window.clearInterval(tick)
+  }, [streaming])
+  if (!thinking && !streaming) return null
+  const label = streaming ? `思考中 · ${seconds ?? 0}s` :
+    `${seconds === undefined ? '思考过程' : `已思考 ${seconds}s`} · 约 ${Array.from(thinking || '').length} 字`
   return <div className="micro-pill-wrap">
     <div className="tool-pill">
-      <button type="button" className="tool-pill-trigger" onClick={() => setOpen(v => !v)}>
+      <button type="button" className="tool-pill-trigger" aria-expanded={open} disabled={!thinking} onClick={() => setOpen(v => !v)}>
         <span className="tool-state-dot is-thinking" />
-        <span>思考过程 · {open ? '点击收起' : '点击展开推演'}</span>
+        <span className="tabular">{label}</span>
       </button>
     </div>
     {open && <div className="micro-pill-body">{thinking}</div>}
@@ -111,7 +215,7 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
         const frame = JSON.parse(data)
         if (frame.error) throw new Error(frame.error.message || '模型生成失败。')
         if (frame.pi_edit_result || frame.pi_auto_edit) resolvedEdit = true
-        if (frame.pi_tool || frame.pi_edit || frame.pi_edit_result || frame.pi_auto_edit || frame.pi_thinking || frame.pi_usage) onAgentFrame(frame)
+        if (frame.pi_tool || frame.pi_edit || frame.pi_edit_result || frame.pi_auto_edit || frame.pi_thinking || frame.pi_usage || frame.pi_notice) onAgentFrame(frame)
         const choice = frame.choices?.[0]
         const text = choice?.delta?.content
         if (typeof text === 'string' && text) {
@@ -129,14 +233,16 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
   }
 }
 
-export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: () => void }) {
+export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; onToggleRail?: () => void }) {
   const [inventory, setInventory] = useState<Inventory>()
   const [model, setModel] = useState('')
-  const [mode, setMode] = useState<ChatMode>(() => sessionStorage.getItem(agentSessionKey) ? 'pi' : 'chat')
+  const [mode, setMode] = useState<ChatMode>('pi')
   const [effort, setEffort] = useState('')
   const [workspaces, setWorkspaces] = useState(savedWorkspaces)
   const [workspace, setWorkspace] = useState(() => savedWorkspaces()[0]?.path ?? '')
   const [workspacePermission, setWorkspacePermission] = useState<WorkspacePermission>('read_only')
+  const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({})
+  const [showProjectBrowser, setShowProjectBrowser] = useState(false)
   const [editOutcomes, setEditOutcomes] = useState<Record<string, EditResult>>({})
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const [loadingAttachments, setLoadingAttachments] = useState(false)
@@ -152,12 +258,31 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
   const [contextTokens, setContextTokens] = useState(0)
   const [sessionNotice, setSessionNotice] = useState('')
   const [savedSessionId, setSavedSessionId] = useState('')
-  const [drawer, setDrawer] = useState<{ title: string; content: string; description?: string }>()
+  const [drawer, setDrawer] = useState<{ title: string; content: string; source?: string; description?: string; kind?: 'diff' | 'html' | 'mermaid'; proposalId?: string }>()
+  const [drawerShowSource, setDrawerShowSource] = useState(false)
+  const [approvalTarget, setApprovalTarget] = useState<HTMLDivElement | null>(null)
+  const [isNarrow, setIsNarrow] = useState(() => window.matchMedia('(max-width: 1080px)').matches)
+  const [paramsOpen, setParamsOpen] = useState(false)
+  const [modelOpen, setModelOpen] = useState(false)
+  const [confirmReset, setConfirmReset] = useState<{ label: string; run: () => void }>()
+  const [pendingArchive, setPendingArchive] = useState<ArchiveTicket>()
+  const [archiveDismissed, setArchiveDismissed] = useState(false)
+  const [archiving, setArchiving] = useState<string[]>([])
+  const [archivedSessions, setArchivedSessions] = useState<ArchivedSessionSummary[]>([])
+  const [showArchived, setShowArchived] = useState(false)
+  const [archivedBusy, setArchivedBusy] = useState(false)
+  const [archivedError, setArchivedError] = useState('')
+  const [confirmPurge, setConfirmPurge] = useState<{ kind: 'one'; session: AgentSessionSummary } | { kind: 'visible'; targets: ArchivedPurgeTarget[] }>()
+  const archiveRef = useRef<ArchiveTicket | null>(null)
+  const parameterRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const restoreSessionId = useRef(sessionStorage.getItem(agentSessionKey))
   const controller = useRef<AbortController | null>(null)
   const attachmentInput = useRef<HTMLInputElement>(null)
   const readingAttachments = useRef(false)
   const scroll = useRef<HTMLDivElement>(null)
+  const stage = useRef<HTMLDivElement>(null)
+  const dock = useRef<HTMLFormElement>(null)
   const pinned = useRef(true)
   const platforms = inventory ? modelPlatforms(inventory) : []
   const efforts = inventory?.reasoning_efforts?.[model] ?? []
@@ -174,6 +299,48 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
       .then(result => setSessions(result.sessions), () => undefined)
   }
 
+  function refreshArchived() {
+    return api<{ sessions: ArchivedSessionSummary[] }>('/v1/agent/sessions/archived', { headers: chatHeaders(key) })
+      .then(result => { setArchivedSessions(result.sessions); setArchivedError('') }, reason => setArchivedError(message(reason)))
+  }
+
+  const visibleSessions = useMemo(() => sessions.filter(item =>
+    item.session_id !== pendingArchive?.session.session_id && !archiving.includes(item.session_id)),
+  [sessions, pendingArchive, archiving])
+  const generalSessions = visibleSessions.filter(item => !item.workspace)
+
+  const projectGroups = useMemo(() => {
+    const groups = new Map<string, { key: string; name: string; path: string; pinned: boolean; sessions: AgentSessionSummary[] }>()
+    for (const ws of workspaces) {
+      const key = normalizeWorkspacePath(ws.path)
+      if (!key || groups.has(key)) continue
+      groups.set(key, { key, name: ws.name, path: ws.path, pinned: true, sessions: [] })
+    }
+    for (const item of visibleSessions) {
+      if (!item.workspace) continue
+      const key = normalizeWorkspacePath(item.workspace)
+      const existing = groups.get(key)
+      if (existing) {
+        existing.sessions.push(item)
+      } else {
+        groups.set(key, {
+          key,
+          name: item.workspace.split(/[\\/]/).filter(Boolean).at(-1) || item.workspace,
+          path: item.workspace,
+          pinned: false,
+          sessions: [item],
+        })
+      }
+    }
+    return Array.from(groups.values())
+  }, [visibleSessions, workspaces])
+
+  function mergeWorkspace(item: Workspace) {
+    const next = saveWorkspaceToStorage(item)
+    setWorkspaces(next)
+    return item
+  }
+
   function applySession(session: AgentSession) {
     setSessionId(session.session_id)
     setSavedSessionId(session.session_id)
@@ -185,7 +352,8 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
     if (session.workspace) {
       const path = session.workspace
       setWorkspace(path)
-      setWorkspaces(previous => previous.some(item => item.path === path) ? previous :
+      const keyNorm = normalizeWorkspacePath(path)
+      setWorkspaces(previous => previous.some(item => normalizeWorkspacePath(item.path) === keyNorm) ? previous :
         [...previous, { name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, path }])
     }
     setTurns(session.turns)
@@ -196,11 +364,146 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
     setFailedTools([])
   }
 
-  function resetConversation() {
+  function resetConversation(nextMode?: ChatMode) {
     restoreSessionId.current = null
+    const id = crypto.randomUUID()
     setTurns([]); setDraft(''); setAttachments([]); setError(''); setFailedTools([]); setEditOutcomes({})
-    setWorkspacePermission('read_only'); setSessionId(crypto.randomUUID()); setSavedSessionId(''); setContextTokens(0); setSessionNotice('')
+    setWorkspacePermission('read_only'); setSessionId(id); setSavedSessionId(''); setContextTokens(0); setSessionNotice('')
     sessionStorage.removeItem(agentSessionKey)
+    if (nextMode) setMode(nextMode)
+    return id
+  }
+
+  function closeNarrowRail() {
+    if (isNarrow && railOpen) onToggleRail?.()
+  }
+
+  function protectDirect(label: string, run: () => void) {
+    if (pendingTurn || sessionBusy || loadingAttachments) return
+    setParamsOpen(false)
+    if (mode === 'chat' && (turns.length > 0 || draft.trim() || attachments.length)) setConfirmReset({ label, run })
+    else run()
+  }
+
+  function requestConversation(nextMode: ChatMode, nextWorkspace?: string, reset = false) {
+    const changedPath = nextWorkspace !== undefined && normalizeWorkspacePath(workspace) !== normalizeWorkspacePath(nextWorkspace)
+    if (!reset && mode === nextMode && !changedPath) return
+    protectDirect(reset ? '新建对话' : '切换对话设置', () => {
+      resetConversation(nextMode)
+      if (nextWorkspace !== undefined) setWorkspace(nextWorkspace)
+      if (turns.length && mode !== 'chat' && savedSessionId && mode !== nextMode) {
+        setSessionNotice(`已将原会话保存至历史，已切换到「${modeLabels[nextMode]}」`)
+      }
+      closeNarrowRail()
+    })
+  }
+
+  function commitArchive(ticket: ArchiveTicket, updateUI = true) {
+    window.clearTimeout(ticket.timer)
+    if (archiveRef.current === ticket) archiveRef.current = null
+    const id = ticket.session.session_id
+    if (updateUI) {
+      setPendingArchive(current => current === ticket ? undefined : current)
+      setArchiving(current => [...current, id])
+    }
+    void api(`/v1/agent/sessions/${encodeURIComponent(id)}`, {
+      method: 'DELETE', headers: chatHeaders(ticket.key), keepalive: true,
+    }).then(async () => {
+      if (!updateUI) return
+      setSessions(current => current.filter(item => item.session_id !== id))
+      await Promise.all([refreshSessions(), refreshArchived()])
+    }, reason => { if (updateUI) setError(message(reason)) }).finally(() => {
+      if (updateUI) setArchiving(current => current.filter(item => item !== id))
+    })
+  }
+
+  async function restoreArchived(id: string) {
+    if (archivedBusy || pendingTurn || sessionBusy) return
+    setArchivedBusy(true)
+    setArchivedError('')
+    try {
+      await api(`/v1/agent/sessions/archived/${encodeURIComponent(id)}/restore`, {
+        method: 'POST', headers: chatHeaders(key),
+      })
+      await Promise.all([refreshSessions(), refreshArchived()])
+      setSessionNotice('已从归档恢复会话。')
+    } catch (reason) {
+      setArchivedError(message(reason))
+    } finally {
+      setArchivedBusy(false)
+    }
+  }
+
+  async function purgeArchived(id: string) {
+    if (archivedBusy) return
+    setArchivedBusy(true)
+    setArchivedError('')
+    try {
+      await api(`/v1/agent/sessions/archived/${encodeURIComponent(id)}`, {
+        method: 'DELETE', headers: chatHeaders(key),
+      })
+      await refreshArchived()
+    } catch (reason) {
+      setArchivedError(message(reason))
+    } finally {
+      setArchivedBusy(false)
+      setConfirmPurge(undefined)
+    }
+  }
+
+  async function purgeVisibleArchived(targets: ArchivedPurgeTarget[]) {
+    if (archivedBusy) return
+    setArchivedBusy(true)
+    setArchivedError('')
+    try {
+      const outcome = await api<{ purged: number; failed?: string[] }>('/v1/agent/sessions/archived', {
+        method: 'DELETE',
+        headers: chatHeaders(key),
+        body: JSON.stringify({ targets }),
+      })
+      await refreshArchived()
+      if (outcome.failed?.length) {
+        setArchivedError('已彻底删除 ' + outcome.purged + ' 条归档会话，' + outcome.failed.length + ' 条删除失败。请重新确认后再试。')
+      } else {
+        setSessionNotice('已彻底删除 ' + outcome.purged + ' 条归档会话。')
+      }
+    } catch (reason) {
+      await refreshArchived()
+      setArchivedError(message(reason))
+    } finally {
+      setArchivedBusy(false)
+      setConfirmPurge(undefined)
+    }
+  }
+
+  function archiveSession(session: AgentSessionSummary) {
+    if (pendingTurn || sessionBusy || loadingAttachments || archiving.includes(session.session_id)) return
+    const previous = archiveRef.current
+    if (previous) commitArchive(previous)
+    const ticket: ArchiveTicket = { session, key, timer: 0 }
+    if (session.session_id === savedSessionId) {
+      ticket.restore = () => {
+        setTurns(turns); setDraft(draft); setAttachments(attachments); setEditOutcomes(editOutcomes)
+        setSessionId(sessionId); setSavedSessionId(savedSessionId); setContextTokens(contextTokens)
+        setMode(mode); setWorkspace(workspace); setWorkspacePermission(workspacePermission)
+        setModel(model); setEffort(effort); setFailedTools(failedTools); setError(error); setSessionNotice(sessionNotice)
+        sessionStorage.setItem(agentSessionKey, savedSessionId)
+      }
+      ticket.blankId = resetConversation()
+    }
+    ticket.timer = window.setTimeout(() => commitArchive(ticket), 5000)
+    archiveRef.current = ticket
+    setPendingArchive(ticket)
+    setArchiveDismissed(false)
+  }
+
+  function undoArchive() {
+    const ticket = archiveRef.current
+    if (!ticket) return
+    window.clearTimeout(ticket.timer)
+    archiveRef.current = null
+    setPendingArchive(undefined)
+    if (ticket.blankId === sessionId && !turns.length && !pendingTurn && !draft && !attachments.length) ticket.restore?.()
   }
 
   async function sessionAction(action: () => Promise<void>) {
@@ -214,9 +517,63 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
   }
 
   async function selectSession(id: string) {
-    if (!id || id === savedSessionId) return
-    await sessionAction(async () => applySession(await api<AgentSession>(`/v1/agent/sessions/${id}`, { headers: chatHeaders(key) })))
+    if (!id) return
+    if (id === savedSessionId) { closeNarrowRail(); return }
+    protectDirect('打开历史会话', () => {
+      void sessionAction(async () => {
+        applySession(await api<AgentSession>(`/v1/agent/sessions/${encodeURIComponent(id)}`, { headers: chatHeaders(key) }))
+        closeNarrowRail()
+      })
+    })
   }
+
+  useEffect(() => () => { if (archiveRef.current) commitArchive(archiveRef.current, false) }, [])
+
+  useEffect(() => {
+    const media = window.matchMedia('(max-width: 1080px)')
+    const update = () => setIsNarrow(media.matches)
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+
+  useEffect(() => {
+    if (!isNarrow || !railOpen) return
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !paramsOpen && !modelOpen &&
+        !showProjectBrowser && !drawer && !confirmReset &&
+        !document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="alertdialog"]')) onToggleRail?.()
+    }
+    window.addEventListener('keydown', close)
+    return () => window.removeEventListener('keydown', close)
+  }, [isNarrow, railOpen, paramsOpen, modelOpen, drawer, confirmReset, showProjectBrowser, onToggleRail])
+
+  usePopoverDismiss(parameterRef, paramsOpen, () => setParamsOpen(false))
+
+  useEffect(() => {
+    const shortcut = (event: Event) => {
+      const action = (event as CustomEvent<string>).detail
+      if (action === 'stop') { controller.current?.abort(); return }
+      if (pendingTurn || sessionBusy || loadingAttachments ||
+        document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="alertdialog"]')) return
+      if (action === 'new') requestConversation('pi', undefined, true)
+      if (action === 'models') { setParamsOpen(false); setModelOpen(true) }
+      if (action === 'workspace') { setParamsOpen(false); setModelOpen(false); setShowProjectBrowser(true) }
+    }
+    window.addEventListener('prism:shortcut', shortcut)
+    return () => window.removeEventListener('prism:shortcut', shortcut)
+  })
+
+  useLayoutEffect(() => {
+    const field = inputRef.current
+    if (!field) return
+    const resize = () => {
+      field.style.height = 'auto'
+      field.style.height = `${Math.min(200, Math.max(24, field.scrollHeight))}px`
+    }
+    resize()
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [draft])
 
   useEffect(() => {
     const load = new AbortController()
@@ -235,6 +592,7 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
       }
     })
     void refreshSessions()
+    void refreshArchived()
     return () => load.abort()
   }, [key])
 
@@ -249,7 +607,8 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
     void api<{ name: string | null; path: string | null; instructions_file?: string | null }>('/local/pi-workspace', { signal: load.signal })
       .then(({ name, path, instructions_file }) => {
         if (!name || !path) return
-        setWorkspaces(previous => [...previous.filter(item => item.path !== path), { name, path, instructions_file }])
+        const norm = normalizeWorkspacePath(path)
+        setWorkspaces(previous => [...previous.filter(item => normalizeWorkspacePath(item.path) !== norm), { name, path, instructions_file }])
         setWorkspace(previous => previous || path)
       }, () => undefined)
     return () => {
@@ -263,6 +622,19 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
   useEffect(() => {
     if (pinned.current && scroll.current) scroll.current.scrollTop = scroll.current.scrollHeight
   }, [pendingTurn, turns])
+
+  useEffect(() => {
+    const stageEl = stage.current
+    const dockEl = dock.current
+    if (!stageEl || !dockEl) return
+    const syncHeight = () => {
+      stageEl.style.setProperty('--composer-h', `${Math.ceil(dockEl.offsetHeight) + 4}px`)
+    }
+    syncHeight()
+    const observer = new ResizeObserver(syncHeight)
+    observer.observe(dockEl)
+    return () => observer.disconnect()
+  }, [])
 
   async function addAttachments(files: File[]) {
     if (readingAttachments.current || controller.current || !files.length) return
@@ -320,11 +692,12 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
     const tools: ToolRun[] = []
     const edits: EditProposal[] = []
     const autoEdits: AutoEdit[] = []
+    const startedAt = Date.now() / 1000
     let thinking = ''
     let partial = ''
 
-    function snapshot(reply: string): Turn {
-      return { user, reply, model, attachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], thinking }
+    function snapshot(reply: string, replyAt?: number): Turn {
+      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], thinking }
     }
     function update() {
       if (controller.current === active) setPendingTurn(snapshot(partial))
@@ -355,12 +728,13 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
           if (frame.pi_edit_result) recordEditResult(frame.pi_edit_result)
           if (frame.pi_auto_edit) autoEdits.push(frame.pi_auto_edit)
           if (frame.pi_thinking) thinking += frame.pi_thinking
+          if (frame.pi_notice) setSessionNotice(frame.pi_notice)
           if (frame.pi_usage) setContextTokens(frame.pi_usage.estimated_context_tokens ?? frame.pi_usage.prompt_tokens ?? 0)
           update()
         },
       )
       if (controller.current === active) {
-        setTurns(previous => [...previous, snapshot(reply)])
+        setTurns(previous => [...previous, snapshot(reply, Date.now() / 1000)])
         setAttachments([])
         if (mode !== 'chat') {
           setSavedSessionId(sessionId)
@@ -383,52 +757,146 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
     }
   }
 
-  function inspect(title: string, content: string, description = '按需代码与终端输出审阅') {
-    setDrawer({ title, content, description })
+  function inspect(title: string, content: string, description = '按需代码与终端输出审阅', proposalId?: string) {
+    setDrawerShowSource(false)
+    setDrawer({ title, content, description, proposalId, kind: 'diff' })
+  }
+
+  const disabled = Boolean(pendingTurn) || sessionBusy || loadingAttachments
+  const paramSummary = [mode === 'workspace' ? '工作区' : mode === 'chat' ? '临时直连' : '',
+    reasoning_effort ? effortLabels[reasoning_effort] ?? reasoning_effort : ''].filter(Boolean).join(' · ') || '参数'
+  const drawerProposalId = drawer?.proposalId
+  const drawerResult = drawerProposalId ? editOutcomes[drawerProposalId] : undefined
+  const drawerPending = Boolean(drawerProposalId && !drawerResult && pendingTurn?.edits?.some(edit => edit.id === drawerProposalId))
+
+  function sessionRow(item: AgentSessionSummary) {
+    return <div className="session-row" key={item.session_id}>
+      <button type="button" className={'session-item' + (item.session_id === savedSessionId ? ' is-active' : '')}
+        disabled={disabled} onClick={() => void selectSession(item.session_id)}>
+        <span className="session-item-title">{item.title || item.model}</span>
+        <span className="session-item-meta" title={item.model}>
+          {[formatRelativeTime(item.updated_at ?? item.created_at), item.model.split('/').at(-1)].filter(Boolean).join(' · ')}
+        </span>
+      </button>
+      <button type="button" className="rail-icon-btn session-archive-btn" title="归档会话" aria-label={`归档 ${item.title || item.model}`}
+        disabled={disabled} onClick={() => archiveSession(item)}><Archive size={12} /></button>
+    </div>
   }
 
   return <div className="chat-layout">
-    <aside className={'glass-island session-rail' + (railOpen ? '' : ' is-collapsed')} aria-label="历史会话">
+    {isNarrow && railOpen && <div className="rail-scrim" aria-hidden="true" onClick={closeNarrowRail} />}
+    <aside className={'glass-island session-rail' + (railOpen ? '' : ' is-collapsed')} inert={!railOpen} aria-label="历史会话">
       <div className="rail-header">
         <span className="rail-title">历史会话</span>
-        <button type="button" className="btn-liquid-primary btn-sm"
-          disabled={Boolean(pendingTurn) || sessionBusy || loadingAttachments || (!turns.length && !draft && !attachments.length && !savedSessionId)}
-          onClick={resetConversation}>
+        <button type="button" className="btn-soft-glass btn-sm"
+          title="新对话 (Ctrl+N)" disabled={disabled} onClick={() => requestConversation('pi', undefined, true)}>
           <Plus size={14} />新对话
         </button>
       </div>
       <div className="session-list">
-        {sessions.length === 0
-          ? <div className="empty">暂无已保存的 Agent 会话</div>
-          : sessions.map(item => (
-            <button
-              key={item.session_id}
-              type="button"
-              className={'session-item' + (item.session_id === savedSessionId ? ' is-active' : '')}
-              disabled={Boolean(pendingTurn) || sessionBusy}
-              onClick={() => void selectSession(item.session_id)}
-            >
-              <span className="session-item-title">{item.title || item.model}</span>
-              <span className="session-item-meta">
-                <span>{item.model}</span>
-                <span>{item.workspace ? '工作区' : 'Pi'}</span>
-              </span>
+        <div className="rail-section">
+          <div className="rail-section-head">
+            <span className="rail-section-title">
+              <MessageSquare size={12} aria-hidden="true" />
+              <span>普通对话</span>
+              <span className="rail-count tabular">{generalSessions.length}</span>
+            </span>
+          </div>
+          {generalSessions.length === 0 ? (
+            <div className="rail-subempty">
+              {mode === 'chat' ? '临时直连不保存历史，切回普通对话可留档' : '暂无已保存的普通对话'}
+            </div>
+          ) : groupRecent(generalSessions).map(group => <div className="session-date-group" key={group.label}>
+            <h3>{group.label}</h3>
+            {group.items.map(sessionRow)}
+          </div>)}
+        </div>
+
+        <div className="rail-section">
+          <div className="rail-section-head">
+            <span className="rail-section-title">
+              <FolderOpen size={12} aria-hidden="true" />
+              <span>项目工作区</span>
+              <span className="rail-count tabular">{projectGroups.length}</span>
+            </span>
+            {projectGroups.length > 0 && <button type="button" className="rail-icon-btn" title="选择本地项目目录" aria-label="选择本地项目目录"
+              disabled={Boolean(pendingTurn) || sessionBusy} onClick={() => setShowProjectBrowser(true)}>
+              <FolderPlus size={13} />
+            </button>}
+          </div>
+          {projectGroups.length === 0 ? (
+            <button type="button" className="rail-empty-btn" disabled={Boolean(pendingTurn) || sessionBusy}
+              onClick={() => setShowProjectBrowser(true)}>
+              <FolderPlus size={14} />
+              <span>选择本地项目目录</span>
             </button>
-          ))}
+          ) : (
+            projectGroups.map(group => {
+              const collapsed = Boolean(collapsedProjects[group.key])
+              const selectedHere = mode === 'workspace' && normalizeWorkspacePath(workspace) === group.key
+              return (
+                <div className="rail-project" key={group.key}>
+                  <div className={'rail-project-row' + (selectedHere ? ' is-active' : '')} title={group.path}>
+                    <button type="button" className="rail-project-toggle"
+                      aria-expanded={!collapsed}
+                      onClick={() => setCollapsedProjects(prev => ({ ...prev, [group.key]: !collapsed }))}>
+                      {collapsed ? <ChevronRight size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+                      <FolderOpen size={13} aria-hidden="true" />
+                      <span>{group.name}</span>
+                    </button>
+                    <div className="rail-project-actions">
+                      <button type="button" className="rail-icon-btn" title={`在 ${group.name} 新建工作区对话`} aria-label={`在 ${group.name} 新建工作区对话`}
+                        disabled={Boolean(pendingTurn) || sessionBusy}
+                        onClick={() => requestConversation('workspace', group.path, true)}>
+                        <Plus size={13} />
+                      </button>
+                      {group.pinned && group.sessions.length === 0 && (
+                        <button type="button" className="rail-icon-btn" title="从列表移除项目" aria-label={`移除 ${group.name}`}
+                          disabled={Boolean(pendingTurn) || sessionBusy}
+                          onClick={() => {
+                            const remaining = removeWorkspaceFromStorage(group.path)
+                            setWorkspaces(remaining)
+                            if (normalizeWorkspacePath(workspace) === group.key) {
+                              const next = remaining[0]?.path ?? ''
+                              if (mode === 'workspace') requestConversation('workspace', next)
+                              else setWorkspace(next)
+                            }
+                          }}>
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {!collapsed && (
+                    <div className="rail-project-sessions">
+                      {group.sessions.length === 0 ? (
+                        <div className="rail-subempty">点击右侧 + 开始项目会话</div>
+                      ) : (
+                        group.sessions.map(sessionRow)
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })
+          )}
+        </div>
       </div>
-      {savedSessionId && (
-        <button type="button" className="btn-ghost-glass" disabled={Boolean(pendingTurn) || sessionBusy}
-          onClick={() => void sessionAction(async () => {
-            await api(`/v1/agent/sessions/${savedSessionId}`, { method: 'DELETE', headers: chatHeaders(key) })
-            resetConversation()
-            await refreshSessions()
-          })}>
-          <Archive size={14} />归档当前会话
+      <div className="rail-footer">
+        <button
+          type="button"
+          className="btn-ghost-glass rail-archive-entry"
+          disabled={Boolean(pendingTurn)}
+          onClick={() => { setShowArchived(true); void refreshArchived() }}
+        >
+          <Archive size={14} aria-hidden="true" />
+          <span>已归档会话</span>
+          {archivedSessions.length > 0 && <span className="rail-count tabular">{archivedSessions.length}</span>}
         </button>
-      )}
+      </div>
     </aside>
 
-    <div className="chat-stage">
+    <div className="chat-stage" ref={stage}>
       <div className="chat-stream-scroll" ref={scroll} aria-label="对话记录" onScroll={event => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
         pinned.current = scrollHeight - scrollTop - clientHeight < 65
@@ -437,34 +905,56 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
           {!turns.length && !pendingTurn && (
             <div className="chat-empty">
               <MessageSquare size={26} />
-              <strong>{mode === 'chat' ? '普通对话模式' : mode === 'pi' ? 'Pi Agent 对话' : 'Pi 工作区 Agent'}</strong>
-              <span>选择模型后输入指令；所有工具调用、Diff 与审批将在本流内简洁呈现。</span>
+              <strong>{mode === 'pi' ? '普通对话（自动保存历史）' : mode === 'workspace' ? '项目工作区 Agent' : '临时直连模式（不保存历史）'}</strong>
+              {mode === 'workspace' && <span className="empty-workspace">
+                <span className="mono" title={workspace}>{workspace || '尚未选择工作区'}</span> · {permissionLabels[workspacePermission]}
+              </span>}
+              <div className="chat-suggestions">{suggestions.map(text => <button key={text} className="btn-soft-glass"
+                type="button" onClick={() => { setDraft(text); inputRef.current?.focus() }}>{text}</button>)}</div>
             </div>
           )}
 
           {[...turns, ...(pendingTurn ? [pendingTurn] : [])].map((turn, index) => (
-            <div className="msg-assistant" key={index} style={{ gap: 14 }}>
+            <div className="msg-assistant turn-stack" key={`${sessionId}-${index}`}>
               <div className="msg-user">
                 <p>{turn.user}</p>
                 <Attachments files={turn.attachments} />
               </div>
 
               <div className="msg-assistant">
-                <div className="actions" style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+                <div className="actions msg-model-meta">
                   <span className="model-color-dot" style={{ background: modelColor(turn.model) }} />
                   <span className="tabular">{turn.model}</span>
                 </div>
 
-                <ThinkingPill thinking={turn.thinking} />
+                <ThinkingPill thinking={turn.thinking} streaming={turn === pendingTurn && !turn.reply} />
                 <ToolRuns tools={turn.tools} onInspect={inspect} />
 
-                <div className="msg-prose">
-                  {turn.reply || (turn.edits?.some(edit => !editOutcomes[edit.id]) ? '等待审批操作…' : '正在推演与生成…')}
-                </div>
+                {turn.reply
+                  ? <>
+                      <MarkdownMessage
+                        content={turn.reply}
+                        streaming={turn === pendingTurn}
+                        isLatestTurn={pendingTurn ? turn === pendingTurn : index === turns.length - 1}
+                        onPreviewDrawer={(title, html, source, kind = 'html') => {
+                          setDrawerShowSource(false)
+                          setDrawer({
+                            title,
+                            content: html,
+                            source,
+                            kind,
+                            description: kind === 'mermaid' ? 'Mermaid 矢量图表预览（支持缩放与导出 SVG）' : 'HTML / SVG 沙箱预览',
+                          })
+                        }}
+                      />
+                      {turn !== pendingTurn && <ReplyFooter content={turn.reply} timestamp={turn.reply_at} />}
+                    </>
+                  : <div className="msg-prose">{turn.edits?.some(edit => !editOutcomes[edit.id]) ? '等待审批操作…' : '正在推演与生成…'}</div>}
 
                 {turn.edits?.map(proposal => (
                   <EditReview key={proposal.id} proposal={proposal} sessionId={sessionId} gatewayKey={key}
-                    result={editOutcomes[proposal.id]} active={turn === pendingTurn} onDecision={recordEditResult} onInspect={inspect} />
+                    result={editOutcomes[proposal.id]} active={turn === pendingTurn} onDecision={recordEditResult} onInspect={inspect}
+                    actionTarget={proposal.id === drawerProposalId ? approvalTarget : null} />
                 ))}
 
                 {turn.auto_edits?.map(edit => (
@@ -480,19 +970,17 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
         </div>
       </div>
 
-      {/* Floating Bottom Glass Composer with Top Fade Mask */}
-      <form className="composer-dock" onSubmit={event => { event.preventDefault(); void send() }}>
-        <div className={'glass-island glass-specular composer-shell' + (pendingTurn ? ' is-flowing' : '')}>
+      {/* Floating Bottom Glass Composer */}
+      <form className="composer-dock" ref={dock} onSubmit={event => { event.preventDefault(); void send() }}>
+        <div className={'glass-island glass-specular composer-shell' + (pendingTurn ? ' is-working' : '')}>
           {mode === 'workspace' && (
             <WorkspaceControls
               workspaces={workspaces}
               selected={workspace}
-              onSelect={path => { if (path !== workspace) { resetConversation(); setWorkspace(path) } }}
+              onSelect={path => requestConversation('workspace', path)}
               onAdd={item => {
-                setWorkspaces(previous => [...previous.filter(old => old.path !== item.path), item])
-                if (item.path !== workspace) resetConversation()
-                setWorkspace(item.path)
-                setWorkspacePermission('read_only')
+                mergeWorkspace(item)
+                requestConversation('workspace', item.path)
               }}
               permission={workspacePermission}
               setPermission={setWorkspacePermission}
@@ -505,14 +993,15 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
 
           <textarea
             className="composer-input"
+            ref={inputRef}
             aria-label="消息"
-            rows={2}
+            rows={1}
             placeholder="输入开发指令或消息，Enter 发送，Shift+Enter 换行，或粘贴截图..."
             value={draft}
             disabled={Boolean(pendingTurn)}
             onChange={event => setDraft(event.target.value)}
             onKeyDown={event => {
-              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault()
                 void send()
               }
@@ -533,77 +1022,236 @@ export function Chat({ railOpen = true }: { railOpen?: boolean; onToggleRail?: (
 
           <div className="composer-toolbar">
             <div className="composer-tools">
-              <div className="model-select-wrap">
-                <span className="model-color-dot" style={{ background: modelColor(model) }} />
-                <select className="select-glass" aria-label="模型" value={model} disabled={Boolean(pendingTurn) || sessionBusy || !platforms.length}
-                  onChange={event => { setModel(event.target.value); setEffort('') }}>
-                  <option value="" disabled>{inventory ? '选择模型' : '加载模型…'}</option>
-                  {platforms.map(platform => <optgroup key={platform.id} label={platform.title}>
-                    {platform.models.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
-                  </optgroup>)}
-                </select>
+              <ModelCombobox inventory={inventory} model={model} setModel={value => { setModel(value); setEffort('') }}
+                disabled={disabled} open={modelOpen} onOpenChange={open => { setModelOpen(open); if (open) setParamsOpen(false) }} />
+              <div className="composer-params" ref={parameterRef}>
+                <button type="button" className="btn-ghost-glass" disabled={disabled} aria-expanded={paramsOpen} aria-haspopup="dialog"
+                  onClick={() => { setParamsOpen(open => !open); setModelOpen(false) }}>
+                  <SlidersHorizontal size={14} /><span>{paramSummary}</span>
+                </button>
+                {paramsOpen && <div className="glass-popover composer-param-panel" role="dialog" aria-label="对话参数">
+                  <div className="field">运行模式
+                    <GlassSelect ariaLabel="运行模式" value={mode}
+                      options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))}
+                      onChange={next => requestConversation(next as ChatMode)} />
+                  </div>
+                  <div className="field">推理强度
+                    <GlassSelect ariaLabel="推理强度" value={reasoning_effort ?? ''} disabled={!efforts.length}
+                      options={[{ value: '', label: '默认' }, ...efforts.map(value => ({ value, label: effortLabels[value] ?? value }))]}
+                      onChange={setEffort} />
+                    {!efforts.length && <span className="micro">当前模型仅支持默认设置</span>}
+                  </div>
+                  <GatewayKey value={key} onChange={setKey} />
+                </div>}
               </div>
-
-              <div className="model-select-wrap">
-                <Layers size={14} aria-hidden="true" />
-                <select className="select-glass" aria-label="运行模式" value={mode} disabled={Boolean(pendingTurn) || sessionBusy}
-                  onChange={event => { resetConversation(); setMode(event.target.value as ChatMode) }}>
-                  <option value="chat">普通对话</option>
-                  <option value="pi">Pi Agent</option>
-                  <option value="workspace">Pi 工作区</option>
-                </select>
-              </div>
-
-              <div className="model-select-wrap" title={efforts.length ? '推理强度' : '当前模型使用默认推理设置'}>
-                <SlidersHorizontal size={14} aria-hidden="true" />
-                <select className="select-glass" aria-label="推理强度" value={reasoning_effort ?? ''} disabled={Boolean(pendingTurn) || !efforts.length}
-                  onChange={event => setEffort(event.target.value)}>
-                  <option value="">默认</option>
-                  {efforts.map(level => <option key={level} value={level}>{effortLabels[level] ?? level}</option>)}
-                </select>
-              </div>
-
-              <details className="chat-gateway">
-                <summary className="btn-ghost-glass" title="配置网关 Key"><KeyRound size={14} /><span>Key</span></summary>
-                <div className="panel"><GatewayKey value={key} onChange={setKey} /></div>
-              </details>
             </div>
 
             <div className="composer-model">
               {Boolean(contextTokens) && (
                 <span className="micro tabular" title="当前上下文估算 Token">{contextTokens.toLocaleString()} tok</span>
               )}
-              {mode !== 'chat' && savedSessionId && (
-                <button type="button" className="btn-ghost-glass" disabled={!model || Boolean(pendingTurn) || sessionBusy}
+              {mode !== 'chat' && savedSessionId && contextTokens >= 4000 && (
+                <button type="button" className="icon-button" aria-label="手动压缩上下文" title="手动压缩上下文" disabled={!model || Boolean(pendingTurn) || sessionBusy}
                   onClick={() => void sessionAction(async () => {
                     await api(`/v1/agent/sessions/${savedSessionId}/compact`, { method: 'POST', headers: chatHeaders(key), body: JSON.stringify({ model }), signal: AbortSignal.timeout(125000) })
                     const session = await api<AgentSession>(`/v1/agent/sessions/${savedSessionId}`, { headers: chatHeaders(key) })
                     setContextTokens(session.estimated_context_tokens)
                     setSessionNotice('上下文已手动压缩，历史记录保留在会话文件中。')
                   })}>
-                  <Minimize2 size={14} /><span>压缩</span>
+                  <Minimize2 size={15} />
                 </button>
               )}
-              <button type="button" className="btn-ghost-glass" aria-label="添加文件或图片" title="添加文件或图片"
+              <button type="button" className="icon-button" aria-label="添加文件或图片" title="添加文件或图片"
                 disabled={Boolean(pendingTurn) || loadingAttachments || attachments.length >= attachmentLimit}
                 onClick={() => attachmentInput.current?.click()}><Paperclip size={16} /></button>
 
               {pendingTurn
-                ? <button type="button" className="btn-liquid-primary btn-sm" aria-label="停止生成" onClick={() => controller.current?.abort()}>
-                    <Square size={13} fill="currentColor" /><span>停止</span>
+                ? <button type="button" className="btn-liquid-primary composer-send-btn" aria-label="停止生成" title="停止生成 (Ctrl+.)" onClick={() => controller.current?.abort()}>
+                    <Square size={13} fill="currentColor" />
                   </button>
-                : <button type="submit" className="btn-liquid-primary btn-sm" disabled={!canSend} aria-label="发送">
-                    <span>发送</span><ArrowUp size={15} />
+                : <button type="submit" className="btn-liquid-primary composer-send-btn" disabled={!canSend} aria-label="发送" title="发送">
+                    <ArrowUp size={16} />
                   </button>}
             </div>
           </div>
         </div>
       </form>
+      {pendingArchive && !archiveDismissed && <div className="undo-toast glass-island" role="status">
+        <span>已归档「{pendingArchive.session.title || pendingArchive.session.model}」</span>
+        <button type="button" className="btn-soft-glass" onClick={undoArchive}>撤销</button>
+        <button type="button" className="icon-button" aria-label="关闭归档提示" onClick={() => setArchiveDismissed(true)}><X size={14} /></button>
+      </div>}
     </div>
 
+    <AlertDialog.Root open={Boolean(confirmReset)} onOpenChange={open => { if (!open) setConfirmReset(undefined) }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="overlay" />
+        <AlertDialog.Content className="modal">
+          <AlertDialog.Title>{confirmReset?.label}？</AlertDialog.Title>
+          <AlertDialog.Description>当前临时直连有 {turns.length} 轮对话及可能的草稿或附件。继续会清空未保存的内容。</AlertDialog.Description>
+          <div className="modal-actions">
+            <AlertDialog.Cancel className="button">取消</AlertDialog.Cancel>
+            <AlertDialog.Action className="button danger-filled" onClick={() => confirmReset?.run()}>确认继续</AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+
+    {showProjectBrowser && (
+      <WorkspaceBrowserSheet
+        gatewayKey={key}
+        initialDir={workspace}
+        onSelect={picked => {
+          mergeWorkspace(picked)
+          requestConversation('workspace', picked.path)
+        }}
+        onClose={() => setShowProjectBrowser(false)}
+      />
+    )}
+
+    {showArchived && (
+      <Sheet
+        className="is-archived"
+        title="已归档会话"
+        description="归档记录保存在本机 data/agent_sessions/archived/，可恢复到活跃列表或彻底清理。"
+        onClose={() => { if (!archivedBusy) setShowArchived(false) }}
+      >
+        <div className="archived-toolbar">
+          <span className="micro tabular">当前显示 {archivedSessions.length} 条已归档会话</span>
+          {archivedSessions.length > 0 && (
+            <button
+              type="button"
+              className="btn-soft-glass btn-danger"
+              disabled={archivedBusy}
+              onClick={() => setConfirmPurge({
+                kind: 'visible',
+                targets: archivedSessions.map(({ session_id, archive_version }) => ({ session_id, archive_version })),
+              })}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+              <span>删除当前列表</span>
+            </button>
+          )}
+        </div>
+        {archivedError && <Notice>{archivedError}</Notice>}
+        <div className="archived-list" role="region" aria-label="已归档会话列表">
+          {archivedSessions.length === 0 ? (
+            <div className="empty">暂无已归档会话</div>
+          ) : (
+            archivedSessions.map(item => (
+              <div className="archived-row" key={item.session_id}>
+                <div className="archived-info">
+                  <div className="archived-title">{item.title || item.model}</div>
+                  <div className="archived-meta">
+                    {item.workspace && (
+                      <span className="archived-ws-tag" title={item.workspace}>
+                        {item.workspace.split(/[\\/]/).filter(Boolean).at(-1) || item.workspace}
+                      </span>
+                    )}
+                    <span title={item.model}>
+                      {[formatRelativeTime(item.archived_at ?? item.updated_at), item.model.split('/').at(-1)].filter(Boolean).join(' · ')}
+                    </span>
+                  </div>
+                </div>
+                <div className="archived-actions">
+                  <button
+                    type="button"
+                    className="btn-soft-glass"
+                    disabled={archivedBusy || Boolean(pendingTurn) || sessionBusy}
+                    onClick={() => void restoreArchived(item.session_id)}
+                  >
+                    <RotateCcw size={13} aria-hidden="true" />
+                    <span>恢复</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost-glass btn-danger-text"
+                    disabled={archivedBusy}
+                    aria-label={`彻底删除 ${item.title || item.model}`}
+                    onClick={() => setConfirmPurge({ kind: 'one', session: item })}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    <span>删除</span>
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </Sheet>
+    )}
+
+    <AlertDialog.Root open={Boolean(confirmPurge)} onOpenChange={open => { if (!open && !archivedBusy) setConfirmPurge(undefined) }}>
+      <AlertDialog.Portal>
+        <AlertDialog.Overlay className="overlay confirm-top-overlay" />
+        <AlertDialog.Content className="modal confirm-top-modal">
+          <AlertDialog.Title>
+            {confirmPurge?.kind === 'visible' ? '彻底删除当前列表中的归档会话？' : '彻底删除这条归档会话？'}
+          </AlertDialog.Title>
+          <AlertDialog.Description>
+            {confirmPurge?.kind === 'visible'
+              ? `将永久删除打开确认框时列表中的 ${confirmPurge.targets.length} 条归档会话。删除后不可恢复。`
+              : `将永久删除「${confirmPurge?.session.title || confirmPurge?.session.model || ''}」的本地 .jsonl 记录，删除后不可恢复。`}
+          </AlertDialog.Description>
+          <div className="modal-actions">
+            <AlertDialog.Cancel className="button" disabled={archivedBusy}>取消</AlertDialog.Cancel>
+            <AlertDialog.Action
+              className="button danger-filled"
+              disabled={archivedBusy}
+              onClick={event => {
+                event.preventDefault()
+                if (confirmPurge?.kind === 'visible') void purgeVisibleArchived(confirmPurge.targets)
+                else if (confirmPurge?.kind === 'one') void purgeArchived(confirmPurge.session.session_id)
+              }}
+            >
+              {archivedBusy ? '处理中…' : '确认彻底删除'}
+            </AlertDialog.Action>
+          </div>
+        </AlertDialog.Content>
+      </AlertDialog.Portal>
+    </AlertDialog.Root>
+
     {drawer && (
-      <Sheet title={drawer.title} description={drawer.description || '按需审阅抽屉'} onClose={() => setDrawer(undefined)}>
-        <DiffBlock content={drawer.content} />
+      <Sheet size="lg" className={drawer.kind === 'diff' ? 'is-diff' : 'is-preview'} title={drawer.title} description={drawer.description || '按需审阅抽屉'} onClose={() => setDrawer(undefined)}>
+        {drawer.kind === 'html' || drawer.kind === 'mermaid' ? (
+          <div className={drawer.kind === 'mermaid' ? 'drawer-mermaid-body' : undefined}>
+            <div className="md-code-actions drawer-code-actions">
+              <button
+                type="button"
+                className={'md-code-tab' + (!drawerShowSource ? ' is-active' : '')}
+                onClick={() => setDrawerShowSource(false)}
+              >
+                <Eye size={13} aria-hidden="true" />
+                <span>{drawer.kind === 'mermaid' ? '图表' : '实时渲染'}</span>
+              </button>
+              <button
+                type="button"
+                className={'md-code-tab' + (drawerShowSource ? ' is-active' : '')}
+                onClick={() => setDrawerShowSource(true)}
+              >
+                <Code2 size={13} aria-hidden="true" />
+                <span>源码</span>
+              </button>
+            </div>
+            {drawerShowSource ? (
+              <div className="md-code-block drawer-code-source">
+                <pre className="md-pre"><code>{drawer.source ?? drawer.content}</code></pre>
+              </div>
+            ) : drawer.kind === 'mermaid' ? (
+              <MermaidDiagram code={drawer.source ?? drawer.content} drawer />
+            ) : (
+              <SandboxPreview title={drawer.title} document={drawer.content} drawer />
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="drawer-diff-content"><DiffBlock content={drawer.content} /></div>
+            {drawerPending && <div className="drawer-approval" ref={setApprovalTarget} />}
+            {drawerResult && <div className="drawer-approval"><Notice tone="good">
+              {editOutcomeLabels[drawerResult.status] || drawerResult.message || '审批已处理'}
+            </Notice></div>}
+          </>
+        )}
       </Sheet>
     )}
   </div>
