@@ -1825,8 +1825,65 @@ html[data-theme="dark"] .md-frame-hint { display: block; margin-bottom: 4px; col
 .parameter-card { border-radius: var(--radius-lg); }
 
 /* Desktop chrome and narrow viewports */
-html[data-tauri] { --caption-safe: 138px; --titlebar-h: 66px; }
-html[data-tauri] .overlay, html[data-tauri] .sheet { top: var(--titlebar-h); }
+html[data-tauri="true"] { --caption-safe: 138px; --titlebar-h: 66px; }
+html[data-tauri="true"] .overlay, html[data-tauri="true"] .sheet { top: var(--titlebar-h); }
+
+html[data-tauri="true"]:not([data-contrast="high"]),
+html[data-tauri="true"]:not([data-contrast="high"]) body {
+  background: transparent;
+}
+html[data-tauri="true"]:not([data-contrast="high"]) .app-shell {
+  background: color-mix(in srgb, var(--bg-solid) 84%, transparent);
+}
+
+.desktop-instance {
+  position: absolute;
+  inset: auto auto 0 22px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.desktop-caption {
+  position: absolute;
+  inset: 0 0 auto auto;
+  display: flex;
+  align-items: center;
+}
+
+.desktop-caption button {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 42px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.desktop-caption button:hover { background: var(--glass-bg-elevated); }
+.desktop-caption button:focus-visible { outline-offset: -3px; }
+.desktop-caption .desktop-caption-close:hover {
+  background: #b42332;
+  color: white;
+}
+.desktop-caption-error {
+  position: absolute;
+  inset: calc(100% + 2px) 6px auto auto;
+  white-space: nowrap;
+  color: var(--text-primary);
+  background: var(--glass-bg-elevated);
+}
+
+@media (forced-colors: active) {
+  html[data-tauri="true"], html[data-tauri="true"] body {
+    background: Canvas;
+    color: CanvasText;
+  }
+  html[data-tauri="true"] .prism-backdrop { opacity: 0; }
+  .desktop-caption button:hover {
+    color: HighlightText;
+    background: Highlight;
+  }
+}
 .top-bar .rail-toggle.is-spacer { visibility: hidden; pointer-events: none; }
 .top-bar-left, .top-bar-right { min-width: 0; }
 .top-bar .gpu-quick-pill { white-space: nowrap; min-width: 0; }

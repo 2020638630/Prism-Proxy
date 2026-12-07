@@ -8,13 +8,18 @@
     <script>
       (function () {
         try {
+          var desktop = Boolean(window.__TAURI_INTERNALS__ && window.__TAURI__);
+          if (desktop) document.documentElement.setAttribute('data-tauri', 'true');
           var savedTheme = localStorage.getItem('prism.theme');
-          var theme = savedTheme === 'dark' || savedTheme === 'light' ? savedTheme : 'light';
+          var systemDark = savedTheme === 'system' && window.matchMedia
+            && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var theme = savedTheme === 'dark' || systemDark ? 'dark' : 'light';
           var savedContrast = localStorage.getItem('prism.contrast');
           var contrast = savedContrast === 'high' || savedContrast === 'normal'
             ? savedContrast
             : (window.matchMedia && window.matchMedia('(prefers-contrast: more)').matches ? 'high' : 'normal');
           document.documentElement.setAttribute('data-theme', theme);
+          if (desktop && window.matchMedia && window.matchMedia('(forced-colors: active)').matches) contrast = 'high';
           document.documentElement.setAttribute('data-contrast', contrast);
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) meta.setAttribute('content', theme === 'dark' ? '#0B0F16' : '#F2F1ED');

@@ -1,3 +1,13 @@
+interface DesktopRuntime {
+  core: { invoke<T>(command: 'desktop_status' | 'desktop_contrast', args?: { high: boolean }): Promise<T> }
+  window: { getCurrentWindow(): { minimize(): Promise<void>; toggleMaximize(): Promise<void>; hide(): Promise<void> } }
+}
+
+export function desktopRuntime() {
+  const runtime = window as Window & { __TAURI_INTERNALS__?: unknown; __TAURI__?: DesktopRuntime }
+  return runtime.__TAURI_INTERNALS__ ? runtime.__TAURI__ : undefined
+}
+
 export type Phase = 'idle' | 'starting' | 'tunneling' | 'loading_model' | 'ready' | 'stopping' | 'error'
 
 export interface Health {

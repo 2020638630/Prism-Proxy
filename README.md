@@ -89,3 +89,18 @@ npm --prefix frontend run test:preview
 回归测试使用模拟上游和临时数据目录。预览安全回归需要 Chromium 系浏览器，可用 `PRISM_PREVIEW_BROWSER` 指定可执行文件。Windows 符号链接用例可能受测试账号权限影响。
 
 本项目采用 [MIT 许可证](LICENSE)。
+
+
+## Windows 原生桌面端
+
+Prism 桌面壳用系统 WebView2 打开同一个本地控制台。它可以复用已运行的 Prism，也可以从本机 Prism 目录启动网关。托盘提供 AI 对话、用量看板、Colab 算力和托管网关重启入口。
+
+在 Windows 上安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK 和 WebView2 Runtime 后，从仓库根目录执行以下命令。
+
+```powershell
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
+```
+
+NSIS 安装包位于 `src-tauri/target/release/bundle/nsis/`。桌面壳托管网关时仍需本机 Prism 目录及其 Python 虚拟环境。安装版可使用 `PRISM_DESKTOP_ROOT` 指向该目录，详细步骤见 [桌面端运行与排查](OPERATIONS.md#windows-桌面端)。

@@ -97,3 +97,17 @@ jobs:
 
       - name: Windows 工作区与归档边界
         run: python -m pytest -q tests/test_agent_tools.py tests/test_agent_sessions.py tests/test_agent_api.py
+
+
+  windows-desktop:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 检查 Windows Tauri 工程
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: 桌面端单元测试
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml

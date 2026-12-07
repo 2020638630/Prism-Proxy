@@ -103,3 +103,36 @@ git status --short
 git diff --cached --name-only
 git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 ```
+
+
+## Windows 桌面端
+
+### 托管目录与端口
+
+`PRISM_DESKTOP_ROOT` 可设为已准备好的 Prism 目录绝对路径。该目录包含 `prism_gateway.py`、已安装项目依赖的 `.venv/Scripts/python.exe` 和 `npm --prefix frontend run build` 生成的 `web/dist/`。从仓库构建产物运行时，桌面壳也会沿可执行文件的父目录查找这三个入口。
+
+启动时会检查 `127.0.0.1:4000`。如果找到外部 Prism，控制台标注「外部实例」，托盘禁用重启按钮。发现无法识别的端口占用者时，状态页提示冲突。托管网关固定监听 `127.0.0.1:4000`，并读取仓库的 `.env` 用于模型、Key 等原有配置。需要其他监听地址或端口时，继续使用 Web 网关的启动方式。
+
+### 窗口与托盘操作
+
+- 关闭窗口或按 Alt+F4 会收起到托盘，托盘图标可重新打开。窗口尺寸、位置和最大化状态随应用保存。
+- 「重启托管网关」和「退出 Prism」只清理本桌面壳创建的进程树。退出先请求 Python 正常收尾，超过 6 秒后清理剩余进程。外部实例继续运行。
+- 「Colab 看门狗」点击后读取当前状态，下一次打开托盘菜单可见结果。启动或释放 Colab 算力仍在控制台进行。
+- 桌面主窗口只导航到固定的本地控制台页面，窗口能力只授予 `127.0.0.1:4000` 的主 WebView。如需打开外部链接，请复制链接到系统浏览器。
+
+### 独立验证
+
+在仓库根目录执行以下命令。
+
+```powershell
+cargo check --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
+```
+
+如需实测 Windows Job 的优雅退出与子进程回收，可用项目虚拟环境运行合成网关用例。该用例不会占用服务端口。
+
+```powershell
+$env:PRISM_DESKTOP_TEST_PYTHON = Join-Path $PWD '.venv\Scripts\python.exe'
+cargo test --locked --manifest-path src-tauri/Cargo.toml managed_python_exits_gracefully_and_reaps_its_child -- --ignored
+```

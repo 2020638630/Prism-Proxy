@@ -1,0 +1,4 @@
+html { color-scheme: light dark; font: 16px "Segoe UI", sans-serif; }
+body { min-height: 100vh; margin: 0; display: grid; place-items: center; background: Canvas; color: CanvasText; }
+main { max-width: 36rem; padding: 2rem; }
+p { line-height: 1.6; }

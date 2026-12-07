@@ -1,0 +1,16 @@
+{
+  "identifier": "prism-console",
+  "description": "Window controls for the local Prism console only",
+  "webviews": ["main"],
+  "local": false,
+  "remote": { "urls": ["http://127.0.0.1:4000/*"] },
+  "permissions": [
+    "allow-desktop-status",
+    "allow-desktop-contrast",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-hide",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
+  ]
+}

@@ -1,8 +1,8 @@
 import * as Switch from '@radix-ui/react-switch'
-import { PanelLeftClose, PanelLeftOpen, Sun } from 'lucide-react'
+import { Minus, PanelLeftClose, PanelLeftOpen, Square, Sun, X } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { api, isWorking, phaseLabel, phaseTone, type Health } from './api'
+import { api, desktopRuntime, isWorking, phaseLabel, phaseTone, type Health } from './api'
 import { SegmentedTabs } from './ui'
 
 const Dashboard = lazy(() => import('./dashboard').then(module => ({ default: module.Dashboard })))
@@ -12,6 +12,7 @@ const Chat = lazy(() => import('./chat').then(module => ({ default: module.Chat 
 
 const chatPath = '/chat'
 const darkScheme = '(prefers-color-scheme: dark)'
+const forcedColors = '(forced-colors: active)'
 
 type NavPath = '/chat' | '/dashboard' | '/studio' | '/model-settings'
 type ThemeMode = 'system' | 'light' | 'dark'
@@ -99,6 +100,10 @@ export function App() {
   })
   const [manualRailOpen, setManualRailOpen] = useState(() => localStorage.getItem('prism-console.collapsed') !== 'true')
   const [gateway, setGateway] = useState<boolean>()
+  const desktop = desktopRuntime()
+  const [desktopStatus, setDesktopStatus] = useState('')
+  const [systemContrast, setSystemContrast] = useState(false)
+  const [captionError, setCaptionError] = useState(false)
   const [theme, setTheme] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('prism.theme')
     return saved === 'dark' || saved === 'system' ? saved : 'light'
@@ -106,7 +111,9 @@ export function App() {
   const [systemDark, setSystemDark] = useState(() => window.matchMedia(darkScheme).matches)
   const effectiveTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme
   const [contrast, setContrast] = useState<ContrastMode>(() =>
-    document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'normal',
+    (desktop ? localStorage.getItem('prism.contrast') : document.documentElement.getAttribute('data-contrast')) === 'high' ||
+      (desktop && !localStorage.getItem('prism.contrast') && window.matchMedia('(prefers-contrast: more)').matches)
+      ? 'high' : 'normal',
   )
   const [appearanceOpen, setAppearanceOpen] = useState(false)
   const appearanceRef = useRef<HTMLDivElement>(null)
@@ -164,10 +171,37 @@ export function App() {
     if (meta) meta.setAttribute('content', effectiveTheme === 'dark' ? '#0B0F16' : '#F2F1ED')
   }, [effectiveTheme, theme])
 
+  useLayoutEffect(() => {
+    if (!desktop) return
+    const media = window.matchMedia(forcedColors)
+    const update = () => setSystemContrast(media.matches)
+    update()
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [desktop])
+
   useEffect(() => {
-    document.documentElement.setAttribute('data-contrast', contrast)
+    if (!desktop) return
+    document.documentElement.dataset.tauri = 'true'
+    void desktop.core.invoke<string>('desktop_status').then(setDesktopStatus, () => setCaptionError(true))
+  }, [desktop])
+
+  useEffect(() => {
+    const high = contrast === 'high' || systemContrast
+    document.documentElement.setAttribute('data-contrast', high ? 'high' : 'normal')
     localStorage.setItem('prism.contrast', contrast)
-  }, [contrast])
+    if (desktop) void desktop.core.invoke('desktop_contrast', { high }).catch(() => {})
+  }, [contrast, desktop, systemContrast])
+
+  async function runCaption(action: 'minimize' | 'toggleMaximize' | 'hide') {
+    if (!desktop) return
+    try {
+      await desktop.window.getCurrentWindow()[action]()
+      setCaptionError(false)
+    } catch {
+      setCaptionError(true)
+    }
+  }
 
   /* Pointer radial specular highlight across glass surfaces */
   useEffect(() => {
@@ -282,6 +316,7 @@ export function App() {
             <span>Prism</span>
             <span className={'live-dot ' + (gateway === true ? 'good' : gateway === false ? 'bad' : '')} />
           </a>
+          {desktop && desktopStatus && <span className="desktop-instance" title={desktopStatus}>{desktopStatus}</span>}
           <button type="button" className={'icon-button rail-toggle' + (route === chatPath ? '' : ' is-spacer')}
             onClick={toggleRail} title="切换会话栏 (Ctrl+B)" tabIndex={route === chatPath ? 0 : -1}
             aria-hidden={route !== chatPath} aria-label={railOpen ? '折叠会话侧栏' : '展开会话侧栏'} aria-expanded={railOpen}>
@@ -339,7 +374,8 @@ export function App() {
                 <Switch.Root
                   type="button"
                   className="switch"
-                  checked={contrast === 'high'}
+                  checked={contrast === 'high' || systemContrast}
+                  disabled={systemContrast}
                   aria-label="切换强对比度模式"
                   onCheckedChange={checked => setContrast(checked ? 'high' : 'normal')}
                 >
@@ -349,6 +385,12 @@ export function App() {
             </div>
           )}
         </div>
+        {desktop && <div className="desktop-caption" aria-label="窗口控制">
+          {captionError && <span className="desktop-caption-error" role="status">窗口操作失败</span>}
+          <button type="button" aria-label="最小化" title="最小化" onClick={() => void runCaption('minimize')}><Minus size={15} /></button>
+          <button type="button" aria-label="最大化或还原" title="最大化或还原" onClick={() => void runCaption('toggleMaximize')}><Square size={13} /></button>
+          <button type="button" className="desktop-caption-close" aria-label="收起到托盘" title="收起到托盘" onClick={() => void runCaption('hide')}><X size={16} /></button>
+        </div>}
       </header>
 
       <main className="page-viewport">
