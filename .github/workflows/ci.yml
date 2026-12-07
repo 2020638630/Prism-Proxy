@@ -63,4 +63,37 @@ jobs:
         run: npm --prefix frontend ci
 
       - name: 前端类型检查与构建
-        run: npm run build
+        run: npm --prefix frontend run build
+
+      - name: 浏览器预览安全回归
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! browser="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"; then
+            echo "::error::Chromium or Google Chrome is required for test:preview"
+            exit 1
+          fi
+          "$browser" --version
+          PRISM_PREVIEW_BROWSER="$browser" npm --prefix frontend run test:preview
+
+  windows-test:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: 安装依赖
+        run: python -m pip install -r requirements-dev.txt
+
+      - name: Windows 工作区与归档边界
+        run: python -m pytest -q tests/test_agent_tools.py tests/test_agent_sessions.py tests/test_agent_api.py

@@ -8,7 +8,7 @@
 | --- | --- |
 | `GET /healthz` | 查看进程是否就绪及当前限额模式。 |
 | `GET /v1/models` | 列出启用通道的模型和可用元数据。目录出现某个 ID 表示代理可识别该路由，账号权限由上游确认。 |
-| `GET /v1/models/{id}` | 查询单模型记录。 |
+| `GET /v1/models/{model_id}` | 查询单模型记录。 |
 | `POST /v1/chat/completions` | 聊天、工具调用与 SSE 流式响应。 |
 | `POST /v1/images/generations` | 通过已配置的生图通道生成图片。 |
 
@@ -58,17 +58,51 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 
 | 方法与路径 | 用途 |
 | --- | --- |
-| `GET /local/pi-workspace` | 查询默认工作区。 |
+| `GET /local/pi-workspace` | 查询默认工作区的 `name`、`path` 和 `instructions_file`。未配置有效目录时均为 `null`。 |
+| `GET /local/pi-workspace/browse` | 浏览本机目录。可用 `path` 查询参数指定本机绝对路径。 |
 | `POST /v1/agent/workspace` | 验证本机绝对目录，返回目录名、路径和项目规范文件。 |
-| `POST /v1/agent/chat` | SSE 启动一轮对话。提交 `model`、UUID `session_id`、`prompt`，可选 `images`、`reasoning_effort`。工作区模式同时提交 `workspace: true`、`workspace_path` 和 `workspace_permission`。 |
-| `POST /v1/agent/changes/{id}` | 提交 `session_id`、`approve` 和可选 `allow_prefix`。`/v1/agent/approvals/{id}` 提供同样的功能。 |
+| `POST /v1/agent/chat` | SSE 启动一轮对话。提交 `model`、UUID `session_id`，并提供 `prompt` 或以非空用户消息结尾的 `messages`。可选 `images`（顶层附件须与 `prompt` 同传）和 `reasoning_effort`。工作区模式设置 `workspace: true`，可用 `workspace_path` 指定绝对目录，省略时尝试 `PI_WORKSPACE_ROOT`。可用 `workspace_permission` 选择权限，默认为 `read_only`。 |
+| `POST /v1/agent/changes/{identifier}` | 提交 `session_id`、`approve` 和可选 `allow_prefix`。`/v1/agent/approvals/{identifier}` 提供同样的功能。 |
 | `GET /v1/agent/sessions` | 列出最近会话。 |
-| `GET /v1/agent/sessions/{id}` | 恢复对话、工具记录和上下文估计。 |
-| `DELETE /v1/agent/sessions/{id}` | 将会话记录归档到本机。 |
-| `POST /v1/agent/sessions/{id}/compact` | 使用指定 `model` 生成交接摘要，会调用上游模型。 |
-| `POST /v1/agent/undo/{id}` | 提交 `session_id`，撤销对应的自动写入。文件变化时返回冲突。 |
+| `GET /v1/agent/sessions/{session_id}` | 恢复对话、工具记录和上下文估计。 |
+| `DELETE /v1/agent/sessions/{session_id}` | 将活跃会话移入本机归档，返回 `{"status":"archived"}`。 |
+| `GET /v1/agent/sessions/archived` | 返回 `{"sessions":[...]}`，最多 100 条可读取的归档摘要。 |
+| `DELETE /v1/agent/sessions/archived` | 永久删除请求体中明确确认的归档条目。 |
+| `POST /v1/agent/sessions/archived/{session_id}/restore` | 恢复一条归档，返回 `status: "restored"` 和 `session_id`。 |
+| `DELETE /v1/agent/sessions/archived/{session_id}` | 永久删除一条归档，返回 `status: "purged"` 和 `session_id`。 |
+| `POST /v1/agent/sessions/{session_id}/compact` | 使用指定 `model` 生成交接摘要，会调用上游模型。 |
+| `POST /v1/agent/undo/{undo_id}` | 提交 `session_id`，撤销对应的自动写入。文件变化时返回冲突。 |
 
-`workspace_permission` 的值为 `read_only`、`ask` 或 `auto_edit`。会话绑定工作区，切换目录时新建会话。`pi_edit` 帧表示等待审批，`pi_edit_result` 是执行结果。其他事件包括 `pi_tool`、`pi_thinking`、`pi_usage` 和 `pi_auto_edit`。普通文本和 `[DONE]` 继续沿用聊天 SSE 结构。
+### 本机目录浏览
+
+省略或传入空的 `path` 时，从网关项目目录的上一级开始。响应包括 `path`、`name`、`parent`（根目录为 `null`）、`instructions_file`（未找到为 `null`）、`roots`、`shortcuts` 和 `entries`。根目录和快捷入口包含 `name`、`path`；子目录还包含 `is_repo`，最多返回 300 项。路径无效或包含符号链接、Junction 时返回 `400`。访问边界或目录权限不符时返回 `403`。
+
+本机接口检查回环对端与 Host。GET 可省略 `Origin`，写操作须提供与控制台匹配的同源 `Origin`。配置了网关 Key 时，`/v1/agent/*` 还须带 Bearer。
+
+### 归档确认
+
+摘要中的 `archive_version` 是由文件元数据生成的版本值，`archived_at` 取文件最后修改时间。批量删除请求的 `targets` 必须包含 1–100 项，每项提供 UUID `session_id` 和列表返回的 `archive_version`（64 个小写十六进制字符）。
+
+```json
+{
+  "targets": [
+    {
+      "session_id": "00000000-0000-4000-8000-000000000001",
+      "archive_version": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  ]
+}
+```
+
+示例值仅用于展示格式。客户端应在确认时固定列表中的 ID 和版本。重复 ID、条目已不存在或版本冲突会在删除前返回 `409`，客户端应刷新列表后重新确认。缺少请求体或字段格式无效返回 `422`。成功时返回 `status: "purged"` 和实际删除数 `purged`。执行阶段若部分失败，返回 `status: "partial"`、`purged` 和失败 ID 列表 `failed`。单条恢复和删除仅使用路径中的 UUID，找不到对应归档时返回 `404`，文件状态冲突时返回 `409`。
+
+### Agent 流式事件
+
+`workspace_permission` 的值为 `read_only`、`ask` 或 `auto_edit`。会话绑定工作区，切换目录时新建会话。会话详情的 `turns` 包含 `user_at` 和可空的 `reply_at`，使用 Unix 时间戳（秒）。
+
+`pi_edit` 帧表示等待审批，`pi_edit_result` 是执行结果。其他事件包括 `pi_tool`、`pi_thinking`、`pi_usage` 和 `pi_auto_edit`。折叠早期工具输出或开始生成阶段性总结时，服务端可发送独立的 `data: {"pi_notice":"…"}` 帧，值为状态提示字符串。普通文本和 `[DONE]` 沿用聊天 SSE 结构。
+
+`AGENT_MAX_STEPS` 在启动时读取，默认 30，整数钳制在 5–60，留空或非整数时使用默认值。它控制一轮 Agent 的探索步数，每步可以包含多个工具调用。预算耗尽后，若上下文仍可容纳请求，Agent 会尝试发送一次不带 `tools` 的总结请求。
 
 ## 用量和工具恢复
 
