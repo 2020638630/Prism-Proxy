@@ -328,3 +328,92 @@ def test_bulk_purge_stale_confirmation_does_not_delete_other_entries(
             unchanged,
             changed,
         }
+
+
+def test_chat_spa_and_legacy_query_share_local_access_guard(monkeypatch, tmp_path):
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<main>SPA fixture</main>", encoding="utf-8")
+    monkeypatch.setattr(vp, "WEB_ROOT", tmp_path)
+    with local_test_client(vp.app) as client:
+        for path in ("/chat", "/model-settings?tab=chat"):
+            response = client.get(path)
+            assert response.status_code == 200
+            assert response.text == "<main>SPA fixture</main>"
+            assert response.headers["cache-control"] == "no-store"
+            assert (
+                client.get(
+                    path, headers={"Origin": "https://example.invalid"}
+                ).status_code
+                == 403
+            )
+    with local_test_client(vp.app, peer="192.0.2.1") as client:
+        assert client.get("/chat").status_code == 403
+
+
+def test_update_and_fork_routes_preserve_source_journal(monkeypatch, tmp_path):
+    from proxy_access import ProxyAccessMiddleware, RejectedOriginLog
+
+    store = AgentSessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(vp, "SESSIONS", store)
+    source = str(uuid4())
+    store.start(source, model="fake")
+    store.append_messages(source, [{"role": "user", "content": "Original request"}])
+    store.append_messages(source, [{"role": "assistant", "content": "Original answer"}])
+    path = f"/v1/agent/sessions/{source}"
+    journal = store.root / f"{source}.jsonl"
+    original = journal.read_bytes()
+    turn = {"turn_index": 0, "user_at": store.get(source)["turns"][0]["user_at"]}
+    auth = {"Authorization": "Bearer synthetic-test-key"}
+    headers = {**ORIGIN, **auth}
+    app = ProxyAccessMiddleware(
+        vp.app,
+        key="synthetic-test-key",
+        origins=[],
+        rejected_origins=RejectedOriginLog(),
+    )
+    with local_test_client(app) as client:
+        assert (
+            client.patch(path, json={"title": "Denied"}, headers=ORIGIN).status_code
+            == 401
+        )
+        assert client.post(path + "/fork", json=turn, headers=ORIGIN).status_code == 401
+        assert (
+            client.patch(path, json={"title": "Denied"}, headers=auth).status_code
+            == 403
+        )
+        assert (
+            client.patch(path, json={"pinned": "yes"}, headers=headers).status_code
+            == 422
+        )
+        assert (
+            client.patch(path, json={"title": "  "}, headers=headers).status_code == 409
+        )
+
+        metadata = client.patch(
+            path, json={"title": "Renamed", "pinned": True}, headers=headers
+        )
+        assert metadata.status_code == 200
+        assert metadata.json()["title"] == "Renamed"
+        assert metadata.json()["pinned"] is True
+        after_metadata = journal.read_bytes()
+        assert after_metadata.startswith(original)
+
+        conflict = client.post(
+            path + "/fork", json={**turn, "user_at": 0.0}, headers=headers
+        )
+        assert conflict.status_code == 409
+        result = client.post(path + "/fork", json=turn, headers=headers)
+        assert result.status_code == 201
+        branch = result.json()
+        assert branch["session_id"] != source
+        assert branch["forked_from"] == source
+        assert branch["fork_turn_index"] == 0
+        assert branch["turns"] == []
+        assert (
+            client.get(
+                f"/v1/agent/sessions/{branch['session_id']}", headers=headers
+            ).json()
+            == branch
+        )
+        assert journal.read_bytes() == after_metadata

@@ -1,5 +1,5 @@
 import { Check, Code2, Copy, Download, Eye, Maximize2 } from 'lucide-react'
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { downloadMermaidSvg, MermaidDiagram } from './mermaid-view'
@@ -134,6 +134,61 @@ type PreviewContext = {
 }
 const PreviewOptions = createContext<PreviewContext>({ streaming: false, isLatestTurn: true })
 
+const grammarLoaders = {
+  typescript: () => import('highlight.js/lib/languages/typescript'),
+  javascript: () => import('highlight.js/lib/languages/javascript'),
+  python: () => import('highlight.js/lib/languages/python'),
+  java: () => import('highlight.js/lib/languages/java'),
+  json: () => import('highlight.js/lib/languages/json'),
+  yaml: () => import('highlight.js/lib/languages/yaml'),
+  bash: () => import('highlight.js/lib/languages/bash'),
+  sql: () => import('highlight.js/lib/languages/sql'),
+  xml: () => import('highlight.js/lib/languages/xml'),
+  css: () => import('highlight.js/lib/languages/css'),
+  rust: () => import('highlight.js/lib/languages/rust'),
+}
+
+const languageNames = new Map([
+  ['ts', 'typescript'], ['tsx', 'typescript'], ['js', 'javascript'],
+  ['jsx', 'javascript'], ['py', 'python'], ['yml', 'yaml'], ['sh', 'bash'],
+  ['shell', 'bash'], ['html', 'xml'], ['htm', 'xml'], ['svg', 'xml'], ['rs', 'rust'],
+])
+
+function highlightedNodes(parent: ParentNode): ReactNode[] {
+  return Array.from(parent.childNodes, (node, index) => {
+    if (node instanceof HTMLSpanElement) {
+      const classes = Array.from(node.classList).filter(name => /^[a-z][\w-]*$/i.test(name))
+      return <span key={index} className={classes.join(' ')}>{highlightedNodes(node)}</span>
+    }
+    return node.textContent
+  })
+}
+
+function HighlightedCode({ code, lang, streaming, wrap }: {
+  code: string; lang: string; streaming: boolean; wrap: boolean
+}) {
+  const [tokens, setTokens] = useState<{ code: string; lang: string; nodes: ReactNode[] }>()
+  useEffect(() => {
+    const grammar = languageNames.get(lang) ?? lang
+    if (streaming || code.length > 60_000 || !Object.hasOwn(grammarLoaders, grammar)) return
+    let stale = false
+    const load = grammarLoaders[grammar as keyof typeof grammarLoaders]
+    void Promise.all([import('highlight.js/lib/core'), load()]).then(([core, definition]) => {
+      if (stale) return
+      const hljs = core.default
+      if (!hljs.getLanguage(grammar)) hljs.registerLanguage(grammar, definition.default)
+      const template = document.createElement('template')
+      template.innerHTML = hljs.highlight(code, { language: grammar, ignoreIllegals: true }).value
+      setTokens({ code, lang, nodes: highlightedNodes(template.content) })
+    }, () => undefined).catch(() => undefined)
+    return () => { stale = true }
+  }, [code, lang, streaming])
+
+  return <pre className={'md-pre' + (wrap ? ' is-wrapped' : '')} tabIndex={wrap ? undefined : 0}>
+    <code>{!streaming && tokens?.code === code && tokens.lang === lang ? tokens.nodes : code}</code>
+  </pre>
+}
+
 function CodeBlock({
   lang, code,
 }: {
@@ -147,6 +202,7 @@ function CodeBlock({
   const [userView, setUserView] = useState<'preview' | 'code'>()
   const [mermaidSvg, setMermaidSvg] = useState('')
   const [copied, setCopied] = useState(false)
+  const [wrap, setWrap] = useState(false)
 
   const autoView: 'preview' | 'code' = isMermaid
     ? (!streaming ? 'preview' : 'code')
@@ -214,6 +270,10 @@ function CodeBlock({
               )}
             </>
           )}
+          {activeView === 'code' && <button type="button" className="md-code-tab"
+            aria-label="代码自动换行" aria-pressed={wrap} onClick={() => setWrap(value => !value)}>
+            {wrap ? '横向滚动' : '自动换行'}
+          </button>}
           <button type="button" className="md-code-tab" onClick={copyCode}>
             {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
             <span>{copied ? '已复制' : '复制'}</span>
@@ -228,9 +288,9 @@ function CodeBlock({
           <SandboxPreview title={`${normalizedLang.toUpperCase()} 沙箱预览`} document={previewDoc} />
         )
       ) : normalizedLang === 'diff' ? (
-        <DiffBlock content={code} />
+        <div className={wrap ? 'md-diff-wrapped' : undefined}><DiffBlock content={code} /></div>
       ) : (
-        <pre className="md-pre"><code>{code}</code></pre>
+        <HighlightedCode lang={normalizedLang} code={code} wrap={wrap} streaming={streaming} />
       )}
     </div>
   )

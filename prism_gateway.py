@@ -2524,9 +2524,13 @@ async def pi_chat(body: pi_runtime.PiRequest, request: Request):
 def pi_list_sessions(request: Request):
     if not _can_manage_providers(request):
         return _err("Pi 会话仅限本机同源控制台访问", 403)
-    return JSONResponse(
-        {"sessions": SESSIONS.list_sessions()}, headers={"Cache-Control": "no-store"}
-    )
+    try:
+        return JSONResponse(
+            {"sessions": SESSIONS.list_sessions()},
+            headers={"Cache-Control": "no-store"},
+        )
+    except (OSError, ValueError):
+        return _err("会话记录无法读取。", 409, "invalid_request_error")
 
 
 @app.get("/v1/agent/sessions/archived")
@@ -2605,6 +2609,56 @@ def pi_get_session(session_id: uuid.UUID, request: Request):
         return _err("会话不存在。", 404, "invalid_request_error")
     except (ValueError, OSError):
         return _err("会话记录无法读取。", 409, "invalid_request_error")
+
+
+class AgentSessionMetadataRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str | None = Field(default=None, min_length=1, max_length=100)
+    pinned: StrictBool | None = None
+
+
+@app.patch("/v1/agent/sessions/{session_id}")
+def pi_update_session(
+    session_id: uuid.UUID, body: AgentSessionMetadataRequest, request: Request
+):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return SESSIONS.update_metadata(session_id, body.model_dump(exclude_unset=True))
+    except KeyError:
+        return _err("会话不存在。", 404, "invalid_request_error")
+    except ValueError as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+    except OSError:
+        return _err("会话记录无法写入。", 409, "invalid_request_error")
+
+
+class AgentSessionForkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    turn_index: int = Field(ge=0, strict=True)
+    user_at: float = Field(strict=True, allow_inf_nan=False)
+
+
+@app.post("/v1/agent/sessions/{session_id}/fork")
+def pi_fork_session(
+    session_id: uuid.UUID, body: AgentSessionForkRequest, request: Request
+):
+    if not _can_manage_providers(request):
+        return _err("Pi 会话仅限本机同源控制台访问", 403)
+    try:
+        return JSONResponse(
+            SESSIONS.fork(session_id, body.turn_index, body.user_at),
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+    except KeyError:
+        return _err("会话不存在。", 404, "invalid_request_error")
+    except ValueError as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+    except OSError:
+        return _err("无法创建会话分支。", 409, "invalid_request_error")
 
 
 @app.delete("/v1/agent/sessions/{session_id}")
@@ -2724,6 +2778,7 @@ async def pi_compact(session_id: uuid.UUID, body: PiCompactRequest, request: Req
         return _err(str(exc), 409, "invalid_request_error")
 
 
+@app.get("/chat", response_class=HTMLResponse)
 @app.get("/dashboard", response_class=HTMLResponse)
 @app.get("/studio", response_class=HTMLResponse)
 @app.get("/model-settings", response_class=HTMLResponse)
@@ -2738,9 +2793,10 @@ def console_page(request: Request):
     index = WEB_ROOT / "dist" / "index.html"
     if index.is_file():
         return FileResponse(index, media_type="text/html", headers=headers)
-    if request.url.path == "/studio":
+    if request.url.path in ("/studio", "/chat"):
+        title = "AI 对话" if request.url.path == "/chat" else "生图工作台"
         return HTMLResponse(
-            "<!doctype html><meta charset=utf-8><title>生图工作台</title>"
+            f"<!doctype html><meta charset=utf-8><title>{title}</title>"
             "<p>请先在项目目录执行 npm --prefix frontend ci 和 npm run build，"
             "然后重启代理。</p>",
             status_code=503,

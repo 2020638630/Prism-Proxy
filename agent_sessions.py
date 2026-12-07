@@ -114,6 +114,49 @@ def _history(records, *, with_models=False):
     return history
 
 
+def _fork_prefix(records, turn_index, user_at):
+    prefix = []
+    remaining = turn_index
+    for record in records:
+        kind = record["type"]
+        if kind == "meta":
+            if "model" in record["meta"]:
+                prefix.append({**record, "meta": {"model": record["meta"]["model"]}})
+        elif kind == "compact":
+            prefix.append(record)
+        else:
+            messages = _message_records(record)
+            if not messages:
+                continue
+            ui = record.get("ui", {})
+            inherited_ui = {
+                name: ui[name]
+                for name in ("model", "user", "internal_image", "thinking")
+                if name in ui
+            }
+            before = []
+            for message in messages:
+                if message["role"] == "user" and not ui.get("internal_image"):
+                    if remaining == 0:
+                        if record["at"] != user_at:
+                            raise ValueError("该回合已变化，请刷新会话后重试。")
+                        break
+                    remaining -= 1
+                before.append(message)
+            if before:
+                prefix.append(
+                    {
+                        "type": "messages",
+                        "at": record["at"],
+                        "messages": before,
+                        "ui": inherited_ui,
+                    }
+                )
+            if len(before) != len(messages):
+                return prefix
+    raise ValueError("该回合不存在，请刷新会话后重试。")
+
+
 def _metadata(records):
     meta = {}
     for record in records:
@@ -288,11 +331,19 @@ class AgentSessionStore:
             or rows[0].get("meta", {}).get("session_id") != path.stem
         ):
             raise ValueError("会话记录标识不匹配。")
+        if (
+            rows
+            and "forked_from" in rows[0]["meta"]
+            and not any(item["type"] == "fork_ready" for item in rows)
+        ):
+            raise ValueError("分支会话记录未完成。")
         if not rows and not allow_missing:
             raise KeyError("会话不存在。")
         return rows, boundary
 
-    def _append(self, path, boundary, kind, /, *, directory=None, **fields):
+    def _append(
+        self, path, boundary, kind, /, *, directory=None, expected=None, **fields
+    ):
         self._last_timestamp = max(time(), nextafter(self._last_timestamp, inf))
         line = (
             json.dumps(
@@ -309,6 +360,10 @@ class AgentSessionStore:
             info = directory.stat(path.name) if directory is not None else path.lstat()
         except FileNotFoundError:
             info = None
+        if expected is not None and (
+            info is None or _archive_version(expected) != _archive_version(info)
+        ):
+            raise ValueError("会话记录已被替换。")
         if (
             info is None
             and boundary
@@ -382,14 +437,19 @@ class AgentSessionStore:
             return meta
 
     def history(self, session_id):
-        with self._lock:
-            rows, _ = self._read(self._path(session_id))
-            return _history(rows)
+        return self._read_history(session_id, with_models=False)
 
     def history_with_models(self, session_id):
+        return self._read_history(session_id, with_models=True)
+
+    def _read_history(self, session_id, *, with_models):
         with self._lock:
-            rows, _ = self._read(self._path(session_id))
-            return _history(rows, with_models=True)
+            try:
+                with pin_directory(self.root) as root:
+                    rows, _ = self._read(self._path(session_id), directory=root)
+            except FileNotFoundError as error:
+                raise KeyError("会话不存在。") from error
+        return _history(rows, with_models=with_models)
 
     def append_messages(self, session_id, messages, *, ui=None):
         if not messages or any(
@@ -398,8 +458,9 @@ class AgentSessionStore:
         ):
             raise ValueError("会话消息格式无效。")
         path = self._path(session_id)
-        with self._lock:
-            _, boundary = self._read(path)
+        with self._lock, pin_directory(self.root) as root:
+            info = root.stat(path.name)
+            _, boundary = self._read(path, directory=root, expected=info)
             # Append the assistant's calls and their tool results in one record.
             fields = (
                 {"message": messages[0]}
@@ -412,6 +473,8 @@ class AgentSessionStore:
                 path,
                 boundary,
                 "message" if len(messages) == 1 else "messages",
+                directory=root,
+                expected=info,
                 **fields,
             )
 
@@ -423,36 +486,152 @@ class AgentSessionStore:
         ):
             raise ValueError("会话用量无效。")
         path = self._path(session_id)
-        with self._lock:
-            _, boundary = self._read(path)
-            self._append(path, boundary, "usage", prompt_tokens=prompt_tokens)
+        with self._lock, pin_directory(self.root) as root:
+            info = root.stat(path.name)
+            _, boundary = self._read(path, directory=root, expected=info)
+            self._append(
+                path,
+                boundary,
+                "usage",
+                directory=root,
+                expected=info,
+                prompt_tokens=prompt_tokens,
+            )
 
     def get(self, session_id):
         with self._lock:
-            rows, _ = self._read(self._path(session_id))
+            try:
+                with pin_directory(self.root) as root:
+                    rows, _ = self._read(self._path(session_id), directory=root)
+            except FileNotFoundError as error:
+                raise KeyError("会话不存在。") from error
+        return self._detail(rows)
+
+    @staticmethod
+    def _detail(rows):
         return {
             **_metadata(rows),
             "turns": _turns(rows),
             "estimated_context_tokens": estimate_context_tokens(_history(rows)),
         }
 
+    def update_metadata(self, session_id, changes):
+        updates = {}
+        if "title" in changes:
+            title = changes["title"]
+            if not isinstance(title, str) or not title.strip() or len(title) > 100:
+                raise ValueError("会话标题须为 1 至 100 个字符。")
+            updates["title"] = title.strip()
+        if "pinned" in changes:
+            if type(changes["pinned"]) is not bool:
+                raise ValueError("置顶字段必须为布尔值。")
+            updates["pinned"] = changes["pinned"]
+        if not updates:
+            raise ValueError("请提交标题或置顶状态。")
+        path = self._path(session_id)
+        with self.turn(session_id), self._lock:
+            try:
+                with pin_directory(self.root) as root:
+                    info = root.stat(path.name)
+                    rows, boundary = self._read(path, directory=root, expected=info)
+                    meta = _metadata(rows)
+                    if any(
+                        meta.get(k, False if k == "pinned" else None) != v
+                        for k, v in updates.items()
+                    ):
+                        self._append(
+                            path,
+                            boundary,
+                            "meta",
+                            directory=root,
+                            expected=info,
+                            meta=updates,
+                        )
+                        rows, _ = self._read(path, directory=root)
+            except FileNotFoundError as error:
+                raise KeyError("会话不存在。") from error
+        return _metadata(rows)
+
+    def fork(self, session_id, turn_index, user_at):
+        source = self._path(session_id)
+        with self.turn(session_id), self._lock:
+            try:
+                with pin_directory(self.root) as root:
+                    rows, _ = self._read(source, directory=root)
+                    prefix = _fork_prefix(rows, turn_index, user_at)
+                    source_meta = _metadata(rows)
+                    target = self._path(uuid4())
+                    now = time()
+                    meta = {
+                        "session_id": target.stem,
+                        "title": ("分支 · " + source_meta["title"])[:100],
+                        "model": source_meta["model"],
+                        "workspace": source_meta["workspace"],
+                        "permission": source_meta["permission"],
+                        "created_at": now,
+                        "last_prompt_tokens": 0,
+                        "forked_from": source.stem,
+                        "fork_turn_index": turn_index,
+                    }
+                    branch = [
+                        {"type": "meta", "at": now, "meta": meta},
+                        *prefix,
+                        {"type": "meta", "at": now, "meta": {"model": meta["model"]}},
+                        {"type": "fork_ready", "at": now},
+                    ]
+                    self._write_fork(root, target.name, branch)
+            except FileNotFoundError as error:
+                raise KeyError("会话不存在。") from error
+        return self._detail(branch)
+
+    @staticmethod
+    def _write_fork(root, name, rows):
+        data = "".join(
+            json.dumps(row, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            + "\n"
+            for row in rows
+        ).encode("utf-8")
+        if len(data) > _MAX_JOURNAL:
+            raise ValueError("分支记录超过大小上限。")
+        fd = root.open_write(name, exclusive=True)
+        # Readers reject a fork without the final marker after an interrupted write.
+        with os.fdopen(fd, "wb") as journal:
+            journal.write(data)
+            journal.flush()
+            os.fsync(journal.fileno())
+
     def list_sessions(self, limit=40):
         with self._lock:
-            summaries = []
-            for path in self.root.glob("*.jsonl"):
-                try:
-                    if _uuid(path.stem) != path.stem:
-                        continue
-                    rows, _ = self._read(path)
-                except (OSError, ValueError, KeyError):
-                    _LOG.warning("Skipping unreadable Agent session %s", path.stem)
-                    continue
-                summaries.append(_metadata(rows))
+            try:
+                with pin_directory(self.root) as root:
+                    summaries = self._list_active_summaries(root)
+            except FileNotFoundError:
+                return []
         return sorted(
             summaries,
-            key=lambda meta: (meta["updated_at"], meta["session_id"]),
+            key=lambda meta: (
+                bool(meta.get("pinned")),
+                meta["updated_at"],
+                meta["session_id"],
+            ),
             reverse=True,
         )[:limit]
+
+    def _list_active_summaries(self, root):
+        summaries = []
+        for name in root.iter_names():
+            path = root.path / name
+            if path.suffix != ".jsonl":
+                continue
+            try:
+                if _uuid(path.stem) != path.stem:
+                    continue
+                rows, _ = self._read(path, directory=root)
+            except (OSError, ValueError, KeyError):
+                _LOG.warning("Skipping unreadable Agent session %s", path.stem)
+                continue
+            summaries.append(_metadata(rows))
+        return summaries
 
     @contextmanager
     def _open_archived_dir(self):

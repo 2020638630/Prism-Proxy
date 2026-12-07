@@ -1,6 +1,7 @@
 import * as Switch from '@radix-ui/react-switch'
 import { PanelLeftClose, PanelLeftOpen, Sun } from 'lucide-react'
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { api, isWorking, phaseLabel, phaseTone, type Health } from './api'
 import { SegmentedTabs } from './ui'
 
@@ -9,10 +10,11 @@ const Settings = lazy(() => import('./settings').then(module => ({ default: modu
 const Studio = lazy(() => import('./studio').then(module => ({ default: module.Studio })))
 const Chat = lazy(() => import('./chat').then(module => ({ default: module.Chat })))
 
-const chatPath = '/model-settings?tab=chat'
+const chatPath = '/chat'
+const darkScheme = '(prefers-color-scheme: dark)'
 
-type NavPath = '/model-settings?tab=chat' | '/dashboard' | '/studio' | '/model-settings'
-type ThemeMode = 'light' | 'dark'
+type NavPath = '/chat' | '/dashboard' | '/studio' | '/model-settings'
+type ThemeMode = 'system' | 'light' | 'dark'
 type ContrastMode = 'normal' | 'high'
 
 const navOptions: readonly { value: NavPath; label: string }[] = [
@@ -25,10 +27,19 @@ const navOptions: readonly { value: NavPath; label: string }[] = [
 function resolveRoute(loc: Pick<Location, 'pathname' | 'search'>): NavPath {
   const pathname = loc.pathname === '/settings' ? '/model-settings' : loc.pathname
   const tab = new URLSearchParams(loc.search).get('tab')
-  if (pathname === '/model-settings' && tab === 'chat') return chatPath
+  if (pathname === chatPath || (pathname === '/model-settings' && tab === 'chat')) return chatPath
   if (pathname === '/studio') return '/studio'
   if (pathname === '/model-settings') return '/model-settings'
   return '/dashboard'
+}
+
+function applyAppearance(update: () => void, animate: boolean) {
+  if (!animate || !document.startViewTransition ||
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    update()
+  } else {
+    document.startViewTransition(() => { flushSync(update) })
+  }
 }
 
 function useColabHealth() {
@@ -88,9 +99,12 @@ export function App() {
   })
   const [manualRailOpen, setManualRailOpen] = useState(() => localStorage.getItem('prism-console.collapsed') !== 'true')
   const [gateway, setGateway] = useState<boolean>()
-  const [theme, setTheme] = useState<ThemeMode>(() =>
-    document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light',
-  )
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    const saved = localStorage.getItem('prism.theme')
+    return saved === 'dark' || saved === 'system' ? saved : 'light'
+  })
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia(darkScheme).matches)
+  const effectiveTheme = theme === 'system' ? (systemDark ? 'dark' : 'light') : theme
   const [contrast, setContrast] = useState<ContrastMode>(() =>
     document.documentElement.getAttribute('data-contrast') === 'high' ? 'high' : 'normal',
   )
@@ -111,6 +125,13 @@ export function App() {
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
+  useEffect(() => {
+    if (route === chatPath && currentUrl.pathname !== chatPath) {
+      window.history.replaceState(window.history.state, '', chatPath)
+      setLocationKey(chatPath)
+    }
+  }, [route, currentUrl.pathname])
+
   /* Auto-collapse session rail cleanly when window narrows to <= 1080px */
   useEffect(() => {
     const media = window.matchMedia('(max-width: 1080px)')
@@ -119,13 +140,29 @@ export function App() {
     return () => media.removeEventListener('change', onResize)
   }, [manualRailOpen])
 
-  /* Apply theme & high-contrast to <html> cleanly */
+  function changeTheme(next: ThemeMode) {
+    if (next === theme) return
+    const dark = window.matchMedia(darkScheme).matches
+    const apply = () => { setSystemDark(dark); setTheme(next) }
+    const nextColor = next === 'system' ? (dark ? 'dark' : 'light') : next
+    applyAppearance(apply, nextColor !== effectiveTheme)
+  }
+
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme)
+    const media = window.matchMedia(darkScheme)
+    const update = (event: MediaQueryListEvent) => {
+      applyAppearance(() => setSystemDark(event.matches), theme === 'system')
+    }
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [theme])
+
+  useLayoutEffect(() => {
+    document.documentElement.setAttribute('data-theme', effectiveTheme)
     localStorage.setItem('prism.theme', theme)
     const meta = document.querySelector('meta[name="theme-color"]')
-    if (meta) meta.setAttribute('content', theme === 'dark' ? '#0B0F16' : '#F2F1ED')
-  }, [theme])
+    if (meta) meta.setAttribute('content', effectiveTheme === 'dark' ? '#0B0F16' : '#F2F1ED')
+  }, [effectiveTheme, theme])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-contrast', contrast)
@@ -292,9 +329,9 @@ export function App() {
                 <SegmentedTabs
                   compact
                   ariaLabel="光线主题"
-                  options={[{ value: 'light', label: '雾白' }, { value: 'dark', label: '黑曜' }]}
+                  options={[{ value: 'system', label: '跟随系统' }, { value: 'light', label: '雾白' }, { value: 'dark', label: '黑曜' }]}
                   value={theme}
-                  onChange={setTheme}
+                  onChange={changeTheme}
                 />
               </div>
               <div className="popover-row">

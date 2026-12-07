@@ -1,6 +1,6 @@
 import * as AlertDialog from '@radix-ui/react-alert-dialog'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Archive, ArrowUp, Check, ChevronDown, ChevronRight, Code2, Copy, Eye, FileText, FolderOpen, FolderPlus, MessageSquare, Minimize2, Paperclip, Plus, RotateCcw, SlidersHorizontal, Square, Trash2, X } from 'lucide-react'
+import { Archive, ArrowUp, Check, ChevronDown, ChevronRight, Code2, Copy, Eye, Download, FileText, FolderOpen, FolderPlus, MessageSquare, Minimize2, Paperclip, Pencil, Pin, Plus, RotateCcw, Search, SlidersHorizontal, Square, Trash2, X } from 'lucide-react'
 import { APIError, api, message, modelColor } from './api'
 import { attachmentAccept, attachmentContent, attachmentLimit, readAttachment, type ChatAttachment } from './chat-attachments'
 import { MarkdownMessage, SandboxPreview } from './markdown-view'
@@ -20,7 +20,7 @@ type ChatMode = 'chat' | 'pi' | 'workspace'
 type ArchivedSessionSummary = AgentSessionSummary & { archive_version: string }
 type ArchivedPurgeTarget = Pick<ArchivedSessionSummary, 'session_id' | 'archive_version'>
 
-type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission; updated_at?: number; created_at?: number; archived_at?: number }
+type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission; updated_at?: number; created_at?: number; archived_at?: number; pinned?: boolean }
 type AgentSession = AgentSessionSummary & { turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
 type AgentUsage = { prompt_tokens?: number; estimated_context_tokens?: number }
 type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
@@ -55,7 +55,9 @@ function formatMessageTime(seconds?: number): { short: string; full: string } {
   }
 }
 
-function ReplyFooter({ content, timestamp }: { content: string; timestamp?: number }) {
+function ReplyFooter({ content, timestamp, onRegenerate }: {
+  content: string; timestamp?: number; onRegenerate?: () => void
+}) {
   const [copied, setCopied] = useState(false)
   const time = formatMessageTime(timestamp)
   function copyReply() {
@@ -77,8 +79,35 @@ function ReplyFooter({ content, timestamp }: { content: string; timestamp?: numb
       >
         {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
       </button>
+      {onRegenerate && <button type="button" className="icon-button msg-copy-btn"
+        aria-label="重新生成" title="重新生成" onClick={onRegenerate}>
+        <RotateCcw size={14} aria-hidden="true" />
+      </button>}
     </div>
   )
+}
+
+export function conversationMarkdown(turns: Turn[], includeThinking = false) {
+  const timestamp = (seconds?: number) => typeof seconds === 'number' && Number.isFinite(seconds)
+    ? formatMessageTime(seconds).full : ''
+  const thought = (value: string) => {
+    let longest = 2
+    for (const match of value.matchAll(/`+/g)) longest = Math.max(longest, match[0].length)
+    const fence = '`'.repeat(longest + 1)
+    return ['<details>', '<summary>思考过程</summary>', '', fence + 'text', value, fence, '', '</details>'].join('\n')
+  }
+
+  const lines = ['# Prism 对话记录']
+  for (const turn of turns) {
+    lines.push('## 用户', timestamp(turn.user_at), turn.user)
+    if (turn.attachments?.length) {
+      lines.push('附件：' + turn.attachments.map(file => file.name.replace(/[\r\n]/g, ' ')).join('、'))
+    }
+    lines.push('## 助手', [turn.model, timestamp(turn.reply_at)].filter(Boolean).join(' · '))
+    if (includeThinking && turn.thinking) lines.push(thought(turn.thinking))
+    if (turn.reply) lines.push(turn.reply)
+  }
+  return lines.filter(Boolean).join('\n\n') + '\n'
 }
 
 function groupRecent(sessions: AgentSessionSummary[]) {
@@ -255,6 +284,12 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   const [failedTools, setFailedTools] = useState<ToolRun[]>([])
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [sessionBusy, setSessionBusy] = useState(false)
+  const [sessionQuery, setSessionQuery] = useState('')
+  const [renaming, setRenaming] = useState<{ id: string; title: string }>()
+  const [replay, setReplay] = useState<{ index: number; editing: boolean; prompt: string }>()
+  const [showExport, setShowExport] = useState(false)
+  const [exportThinking, setExportThinking] = useState(false)
+  const [actionError, setActionError] = useState('')
   const [contextTokens, setContextTokens] = useState(0)
   const [sessionNotice, setSessionNotice] = useState('')
   const [savedSessionId, setSavedSessionId] = useState('')
@@ -304,20 +339,23 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       .then(result => { setArchivedSessions(result.sessions); setArchivedError('') }, reason => setArchivedError(message(reason)))
   }
 
+  const query = sessionQuery.trim().toLocaleLowerCase()
   const visibleSessions = useMemo(() => sessions.filter(item =>
-    item.session_id !== pendingArchive?.session.session_id && !archiving.includes(item.session_id)),
-  [sessions, pendingArchive, archiving])
-  const generalSessions = visibleSessions.filter(item => !item.workspace)
+    item.session_id !== pendingArchive?.session.session_id && !archiving.includes(item.session_id) &&
+    (!query || [item.title, item.model, item.workspace].some(value => value?.toLocaleLowerCase().includes(query)))),
+  [sessions, pendingArchive, archiving, query])
+  const pinnedSessions = visibleSessions.filter(item => item.pinned)
+  const generalSessions = visibleSessions.filter(item => !item.workspace && !item.pinned)
 
   const projectGroups = useMemo(() => {
     const groups = new Map<string, { key: string; name: string; path: string; pinned: boolean; sessions: AgentSessionSummary[] }>()
-    for (const ws of workspaces) {
+    for (const ws of query ? [] : workspaces) {
       const key = normalizeWorkspacePath(ws.path)
       if (!key || groups.has(key)) continue
       groups.set(key, { key, name: ws.name, path: ws.path, pinned: true, sessions: [] })
     }
     for (const item of visibleSessions) {
-      if (!item.workspace) continue
+      if (!item.workspace || item.pinned) continue
       const key = normalizeWorkspacePath(item.workspace)
       const existing = groups.get(key)
       if (existing) {
@@ -333,7 +371,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       }
     }
     return Array.from(groups.values())
-  }, [visibleSessions, workspaces])
+  }, [visibleSessions, workspaces, query])
 
   function mergeWorkspace(item: Workspace) {
     const next = saveWorkspaceToStorage(item)
@@ -658,17 +696,21 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   }
 
   async function send() {
-    if (!canSend || controller.current || readingAttachments.current) return
+    if (canSend) await sendTurn(draft.trim(), attachments)
+  }
+
+  async function sendTurn(originalDraft: string, outgoingAttachments: ChatAttachment[],
+    target = { id: sessionId, previous: turns }) {
+    if (controller.current || readingAttachments.current) return
     const active = new AbortController()
     controller.current = active
-    const originalDraft = draft.trim()
     const user = originalDraft || '请查看附件。'
     setDraft('')
     setError('')
     setFailedTools([])
     setSessionNotice('')
     pinned.current = true
-    setPendingTurn({ user, reply: '', model, attachments })
+    setPendingTurn({ user, reply: '', model, attachments: outgoingAttachments })
 
     function userMessage(prompt: string, files?: ChatAttachment[]) {
       const { text, images } = attachmentContent(prompt, files)
@@ -678,7 +720,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       ] : text }
     }
 
-    const messages = mode === 'chat' ? turns.flatMap(turn => {
+    const messages = mode === 'chat' ? target.previous.flatMap(turn => {
       const outcomes = (turn.edits ?? []).flatMap(edit => {
         const label = editOutcomeLabels[editOutcomes[edit.id]?.status]
         return label ? [`${label} ${edit.path}`] : []
@@ -697,7 +739,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
     let partial = ''
 
     function snapshot(reply: string, replyAt?: number): Turn {
-      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], thinking }
+      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments: outgoingAttachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], thinking }
     }
     function update() {
       if (controller.current === active) setPendingTurn(snapshot(partial))
@@ -705,14 +747,14 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
 
     try {
       const path = mode !== 'chat' ? '/v1/agent/chat' : '/v1/chat/completions'
-      const current = attachmentContent(user, attachments)
+      const current = attachmentContent(user, outgoingAttachments)
       const input = mode !== 'chat' ? {
         model, prompt: current.text, images: current.images.map(image => ({ mimeType: image.mimeType, data: image.url.slice(image.url.indexOf(',') + 1) })),
-        reasoning_effort, session_id: sessionId, workspace: mode === 'workspace',
+        reasoning_effort, session_id: target.id, workspace: mode === 'workspace',
         workspace_path: mode === 'workspace' ? workspace : undefined,
         workspace_permission: mode === 'workspace' ? workspacePermission : undefined,
-      } : { model, messages: [...messages, userMessage(user, attachments)], reasoning_effort, stream: true }
-      if (mode !== 'chat') sessionStorage.setItem(agentSessionKey, sessionId)
+      } : { model, messages: [...messages, userMessage(user, outgoingAttachments)], reasoning_effort, stream: true }
+      if (mode !== 'chat') sessionStorage.setItem(agentSessionKey, target.id)
       const signal = mode !== 'chat' ? active.signal : AbortSignal.any([active.signal, AbortSignal.timeout(360000)])
       const reply = await streamReply(path, input, key, signal,
         reply => { partial = reply; update() },
@@ -737,13 +779,18 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         setTurns(previous => [...previous, snapshot(reply, Date.now() / 1000)])
         setAttachments([])
         if (mode !== 'chat') {
-          setSavedSessionId(sessionId)
+          setSavedSessionId(target.id)
+          const saved = await api<AgentSession>(`/v1/agent/sessions/${target.id}`, {
+            headers: chatHeaders(key),
+          }).catch(() => undefined)
+          if (saved && controller.current === active) setTurns(saved.turns)
           void refreshSessions()
         }
       }
     } catch (reason) {
       if (controller.current === active) {
         setDraft(originalDraft)
+        setAttachments(outgoingAttachments)
         setFailedTools(tools)
         setError(active.signal.aborted ? '已停止生成，原消息已放回输入框。' : message(reason))
         if (edits.length || autoEdits.length || partial) setTurns(previous => [...previous, snapshot(partial || '回合已中断。')])
@@ -755,6 +802,78 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         setPendingTurn(undefined)
       }
     }
+  }
+
+  async function changeSessionMetadata(id: string, fields: { title?: string; pinned?: boolean }) {
+    if (sessionBusy || controller.current) return
+    setActionError('')
+    setSessionBusy(true)
+    try {
+      const updated = await api<AgentSessionSummary>(`/v1/agent/sessions/${encodeURIComponent(id)}`, {
+        method: 'PATCH', headers: chatHeaders(key), body: JSON.stringify(fields),
+      })
+      setSessions(previous => previous.map(item => item.session_id === id ? updated : item)
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+          (b.updated_at ?? 0) - (a.updated_at ?? 0) || b.session_id.localeCompare(a.session_id)))
+      setRenaming(undefined)
+      await refreshSessions()
+    } catch (reason) {
+      if (renaming) setActionError(message(reason))
+      else setError(message(reason))
+    } finally {
+      setSessionBusy(false)
+    }
+  }
+
+  function openReplay(index: number, editing: boolean) {
+    setActionError('')
+    setReplay({ index, editing, prompt: turns[index].user })
+  }
+
+  async function replayTurn() {
+    if (!replay || !replay.prompt.trim() || sessionBusy || controller.current || readingAttachments.current) return
+    const selection = replay
+    const files = turns[selection.index].attachments ?? []
+    setSessionBusy(true)
+    setActionError('')
+    try {
+      if (mode === 'chat') {
+        const id = crypto.randomUUID()
+        const previous = turns.slice(0, selection.index)
+        setSessionId(id)
+        setTurns(previous)
+        setReplay(undefined)
+        await sendTurn(selection.prompt.trim(), files, { id, previous })
+      } else {
+        const branch = await api<AgentSession>(`/v1/agent/sessions/${encodeURIComponent(savedSessionId)}/fork`, {
+          method: 'POST', headers: chatHeaders(key),
+          body: JSON.stringify({ turn_index: selection.index, user_at: turns[selection.index].user_at }),
+        })
+        applySession(branch)
+        // Keep the model and permission selected for this new execution.
+        setModel(model)
+        setEffort(effort)
+        setWorkspacePermission(workspacePermission)
+        setReplay(undefined)
+        void refreshSessions()
+        await sendTurn(selection.prompt.trim(), files, { id: branch.session_id, previous: branch.turns })
+      }
+    } catch (reason) {
+      setActionError(message(reason))
+    } finally {
+      setSessionBusy(false)
+    }
+  }
+
+  function downloadConversation() {
+    const blob = new Blob([conversationMarkdown(turns, exportThinking)], { type: 'text/markdown;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'prism-conversation.md'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    setShowExport(false)
   }
 
   function inspect(title: string, content: string, description = '按需代码与终端输出审阅', proposalId?: string) {
@@ -773,13 +892,20 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
     return <div className="session-row" key={item.session_id}>
       <button type="button" className={'session-item' + (item.session_id === savedSessionId ? ' is-active' : '')}
         disabled={disabled} onClick={() => void selectSession(item.session_id)}>
-        <span className="session-item-title">{item.title || item.model}</span>
+        <span className="session-item-title">{item.pinned && <Pin size={12} aria-hidden="true" />}{item.title || item.model}</span>
         <span className="session-item-meta" title={item.model}>
           {[formatRelativeTime(item.updated_at ?? item.created_at), item.model.split('/').at(-1)].filter(Boolean).join(' · ')}
         </span>
       </button>
-      <button type="button" className="rail-icon-btn session-archive-btn" title="归档会话" aria-label={`归档 ${item.title || item.model}`}
-        disabled={disabled} onClick={() => archiveSession(item)}><Archive size={12} /></button>
+      <div className="session-row-actions">
+        <button type="button" className="rail-icon-btn" title="重命名" aria-label={`重命名 ${item.title || item.model}`}
+          disabled={disabled} onClick={() => { setActionError(''); setRenaming({ id: item.session_id, title: item.title }) }}><Pencil size={12} /></button>
+        <button type="button" className="rail-icon-btn" aria-pressed={Boolean(item.pinned)}
+          title={item.pinned ? '取消置顶' : '置顶'} aria-label={item.pinned ? '取消置顶' : '置顶'}
+          disabled={disabled} onClick={() => void changeSessionMetadata(item.session_id, { pinned: !item.pinned })}><Pin size={12} /></button>
+        <button type="button" className="rail-icon-btn session-archive-btn" title="归档会话" aria-label={`归档 ${item.title || item.model}`}
+          disabled={disabled} onClick={() => archiveSession(item)}><Archive size={12} /></button>
+      </div>
     </div>
   }
 
@@ -793,7 +919,17 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
           <Plus size={14} />新对话
         </button>
       </div>
+      <label className="session-search">
+        <Search size={14} aria-hidden="true" />
+        <input type="search" placeholder="搜索会话" aria-label="搜索会话"
+          value={sessionQuery} onChange={event => setSessionQuery(event.target.value)} />
+      </label>
       <div className="session-list">
+        {query && !visibleSessions.length && <p className="rail-subempty" role="status">没有匹配的会话</p>}
+        {pinnedSessions.length > 0 && <section className="rail-section" aria-label="置顶会话">
+          <div className="rail-section-head"><span className="rail-section-title"><Pin size={12} />置顶</span></div>
+          {pinnedSessions.map(sessionRow)}
+        </section>}
         <div className="rail-section">
           <div className="rail-section-head">
             <span className="rail-section-title">
@@ -802,11 +938,11 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
               <span className="rail-count tabular">{generalSessions.length}</span>
             </span>
           </div>
-          {generalSessions.length === 0 ? (
+          {generalSessions.length === 0 ? (!query && (
             <div className="rail-subempty">
               {mode === 'chat' ? '临时直连不保存历史，切回普通对话可留档' : '暂无已保存的普通对话'}
             </div>
-          ) : groupRecent(generalSessions).map(group => <div className="session-date-group" key={group.label}>
+          )) : groupRecent(generalSessions).map(group => <div className="session-date-group" key={group.label}>
             <h3>{group.label}</h3>
             {group.items.map(sessionRow)}
           </div>)}
@@ -832,7 +968,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
             </button>
           ) : (
             projectGroups.map(group => {
-              const collapsed = Boolean(collapsedProjects[group.key])
+              const collapsed = !query && Boolean(collapsedProjects[group.key])
               const selectedHere = mode === 'workspace' && normalizeWorkspacePath(workspace) === group.key
               return (
                 <div className="rail-project" key={group.key}>
@@ -896,6 +1032,37 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       </div>
     </aside>
 
+    {renaming && <Sheet title="重命名会话" description="输入新标题。" onClose={() => { if (!sessionBusy) setRenaming(undefined) }}>
+      <form className="session-dialog-form" onSubmit={event => {
+        event.preventDefault()
+        void changeSessionMetadata(renaming.id, { title: renaming.title })
+      }}>
+        <input aria-label="会话标题" maxLength={100} value={renaming.title}
+          onChange={event => setRenaming({ ...renaming, title: event.target.value })} />
+        {actionError && <Notice>{actionError}</Notice>}
+        <button className="button primary" disabled={sessionBusy || !renaming.title.trim()}>保存</button>
+      </form>
+    </Sheet>}
+    {replay && <Sheet title={replay.editing ? '编辑重发' : '重新生成'} description={mode === 'chat'
+      ? '从所选消息继续，当前临时视图会替换后续回复。'
+      : '从所选消息之前建立新会话。原会话仍可打开。工作区文件操作沿用当前权限。'}
+      onClose={() => { if (!sessionBusy) setReplay(undefined) }}>
+      <form className="session-dialog-form" onSubmit={event => { event.preventDefault(); void replayTurn() }}>
+        {replay.editing && <textarea aria-label="编辑后的消息" rows={5} maxLength={500_000}
+          value={replay.prompt} onChange={event => setReplay({ ...replay, prompt: event.target.value })} />}
+        {actionError && <Notice>{actionError}</Notice>}
+        <button className="button primary" disabled={sessionBusy || !replay.prompt.trim()}>
+          {mode === 'chat' ? '继续' : '创建分支并发送'}
+        </button>
+      </form>
+    </Sheet>}
+    {showExport && <Sheet title="导出 Markdown" description="下载当前对话的 Markdown 文件。" onClose={() => setShowExport(false)}>
+      <div className="session-dialog-form">
+        <label className="export-thinking"><input type="checkbox" checked={exportThinking}
+          onChange={event => setExportThinking(event.target.checked)} />包含思考过程</label>
+        <button className="button primary" type="button" onClick={downloadConversation}>下载 Markdown</button>
+      </div>
+    </Sheet>}
     <div className="chat-stage" ref={stage}>
       <div className="chat-stream-scroll" ref={scroll} aria-label="对话记录" onScroll={event => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
@@ -919,6 +1086,9 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
               <div className="msg-user">
                 <p>{turn.user}</p>
                 <Attachments files={turn.attachments} />
+                {turn !== pendingTurn && (mode === 'chat' || savedSessionId) && <button
+                  type="button" className="icon-button message-edit-btn" aria-label="编辑重发" title="编辑重发"
+                  disabled={disabled} onClick={() => openReplay(index, true)}><Pencil size={13} /></button>}
               </div>
 
               <div className="msg-assistant">
@@ -947,7 +1117,8 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
                           })
                         }}
                       />
-                      {turn !== pendingTurn && <ReplyFooter content={turn.reply} timestamp={turn.reply_at} />}
+                      {turn !== pendingTurn && <ReplyFooter content={turn.reply} timestamp={turn.reply_at}
+                        onRegenerate={!disabled && (mode === 'chat' || savedSessionId) ? () => openReplay(index, false) : undefined} />}
                     </>
                   : <div className="msg-prose">{turn.edits?.some(edit => !editOutcomes[edit.id]) ? '等待审批操作…' : '正在推演与生成…'}</div>}
 
@@ -965,6 +1136,12 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
             </div>
           ))}
 
+          {turns.length > 0 && <div className="conversation-actions">
+            <button type="button" className="btn-ghost-glass" disabled={disabled}
+              onClick={() => { setExportThinking(false); setShowExport(true) }}>
+              <Download size={14} aria-hidden="true" />导出 Markdown
+            </button>
+          </div>}
           {sessionNotice && <Notice tone="good">{sessionNotice}</Notice>}
           {error && <Notice>{error}<ToolRuns tools={failedTools} onInspect={inspect} /></Notice>}
         </div>

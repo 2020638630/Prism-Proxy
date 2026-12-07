@@ -386,3 +386,92 @@ def test_session_store_refuses_a_junction_in_the_configured_root(tmp_path):
         assert list(real_data.iterdir()) == []
     finally:
         alias.rmdir()
+
+
+def test_metadata_appends_and_keeps_pinned_sessions_at_the_top(tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    first, second = str(uuid4()), str(uuid4())
+    store.start(first, model="mock", title="Original")
+    path = store.root / f"{first}.jsonl"
+    original = path.read_bytes()
+    store.update_metadata(first, {"title": " Revised ", "pinned": True})
+    store.start(second, model="mock")
+    assert path.read_bytes().startswith(original)
+    assert [item["session_id"] for item in store.list_sessions()] == [first, second]
+    assert store.get(first)["title"] == "Revised"
+    with store.turn(first), pytest.raises(ValueError, match="进行中"):
+        store.update_metadata(first, {"title": "Busy"})
+    store.update_metadata(first, {"pinned": False})
+    store.append_messages(second, [{"role": "user", "content": "Newer"}])
+    assert [item["session_id"] for item in store.list_sessions()] == [second, first]
+
+
+def test_fork_preserves_prefix_and_excludes_source_undo(tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = str(uuid4())
+    store.start(source, model="model-a", workspace=workspace, permission="ask")
+    store.append_messages(source, [{"role": "user", "content": "First"}])
+    store.append_messages(
+        source,
+        [{"role": "assistant", "content": "First reply"}],
+        ui={"model": "model-a", "auto_edits": [{"undo_id": "original-only"}]},
+    )
+    store.record_undo(
+        source,
+        path="sample.txt",
+        workspace=workspace,
+        original_b64=None,
+        after_sha256="0" * 64,
+    )
+    store.start(source, model="model-b", workspace=workspace, permission="ask")
+    store.append_messages(source, [{"role": "user", "content": "Second"}])
+    store.append_messages(source, [{"role": "assistant", "content": "Second reply"}])
+    source_path = store.root / f"{source}.jsonl"
+    original = source_path.read_bytes()
+    user_at = store.get(source)["turns"][1]["user_at"]
+
+    branch = store.fork(source, 1, user_at)
+    identifier = branch["session_id"]
+    assert branch["workspace"] == str(workspace.resolve())
+    assert branch["permission"] == "ask"
+    assert [(turn["user"], turn["reply"]) for turn in branch["turns"]] == [
+        ("First", "First reply")
+    ]
+    assert branch["turns"][0]["auto_edits"] == []
+    assert [model for _, model in store.history_with_models(identifier)] == [
+        "model-a",
+        "model-a",
+    ]
+    assert b"original-only" not in (store.root / f"{identifier}.jsonl").read_bytes()
+    store.append_messages(identifier, [{"role": "user", "content": "Edited second"}])
+    assert store.get(identifier)["turns"][-1]["user"] == "Edited second"
+    assert source_path.read_bytes() == original
+    with pytest.raises(ValueError, match="不存在"):
+        store.fork(source, 2, user_at)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Junction")
+def test_metadata_and_fork_reject_junction_in_session_root(tmp_path):
+    import _winapi
+
+    real = tmp_path / "sessions"
+    store = AgentSessionStore(real)
+    session_id = str(uuid4())
+    store.start(session_id, model="mock")
+    journal = real / f"{session_id}.jsonl"
+    original = journal.read_bytes()
+    alias = tmp_path / "alias"
+    _winapi.CreateJunction(str(real), str(alias))
+    try:
+        aliased = AgentSessionStore(alias)
+        for action in (
+            lambda: aliased.update_metadata(session_id, {"pinned": True}),
+            lambda: aliased.fork(session_id, 0, 0),
+        ):
+            with pytest.raises((ValueError, OSError)):
+                action()
+        assert journal.read_bytes() == original
+    finally:
+        os.rmdir(alias)

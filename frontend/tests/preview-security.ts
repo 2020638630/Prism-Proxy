@@ -1,8 +1,11 @@
 import { createElement } from 'react'
 import { createRoot } from 'react-dom/client'
+import { App } from '../src/app'
+import { conversationMarkdown } from '../src/chat'
 import { buildPreviewDocument, MarkdownMessage } from '../src/markdown-view'
 import { enqueueRender } from '../src/mermaid-sandbox'
 import { safeMermaidSvg } from '../src/preview-security'
+import '../src/styles.css'
 
 const resource = location.origin + '/preview-regression-resource'
 const summary = document.getElementById('result')!
@@ -18,15 +21,181 @@ async function loadStaticPreview(lang: string, markup: string) {
   const height = new Promise<number>(resolve => {
     function receive(event: MessageEvent) {
       if (event.source !== preview.contentWindow || event.origin !== 'null') return
-      if (typeof event.data?.__prism_h !== 'number') return
+      const pixels = event.data?.__prism_h
+      if (typeof pixels !== 'number' || !Number.isFinite(pixels) || pixels <= 0) return
       window.removeEventListener('message', receive)
-      resolve(event.data.__prism_h)
+      resolve(pixels)
     }
     window.addEventListener('message', receive)
   })
   document.body.appendChild(preview)
   check(await height > 0, 'Trusted height reporter did not run')
   return preview
+}
+
+async function waitFor<T>(read: () => T | null | undefined | false, label: string): Promise<T> {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const value = read()
+    if (value) return value
+    await new Promise(resolve => setTimeout(resolve, 25))
+  }
+  throw new Error(label)
+}
+
+function checkSessionRail(rail: HTMLElement, rows: HTMLElement[]) {
+  const list = rail.querySelector<HTMLElement>('.session-list')!
+  check(list.scrollWidth <= list.clientWidth,
+    'Session list overflowed: ' + list.scrollWidth + ' > ' + list.clientWidth)
+  for (const row of rows) {
+    row.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    const context = row.closest('.rail-project-sessions') ? 'workspace' : 'regular'
+    for (const selector of ['.session-item-title', '.session-item-meta']) {
+      const label = row.querySelector<HTMLElement>(selector)!
+      check(label.scrollWidth > label.clientWidth && getComputedStyle(label).textOverflow === 'ellipsis',
+        context + ' long session label did not truncate: ' + selector)
+    }
+    const railBounds = rail.getBoundingClientRect()
+    const listBounds = list.getBoundingClientRect()
+    const left = Math.max(0, railBounds.left, listBounds.left + list.clientLeft)
+    const right = Math.min(innerWidth, railBounds.right, listBounds.left + list.clientLeft + list.clientWidth)
+    const top = Math.max(0, railBounds.top, listBounds.top + list.clientTop)
+    const bottom = Math.min(innerHeight, railBounds.bottom, listBounds.top + list.clientTop + list.clientHeight)
+    const actions = row.querySelectorAll<HTMLButtonElement>('.session-row-actions button')
+    check(actions.length === 3, context + ' session row lost an action')
+    for (const action of actions) {
+      const box = action.getBoundingClientRect()
+      check(box.width > 0 && box.height > 0 && box.left >= left && box.right <= right + 0.5 &&
+        box.top >= top && box.bottom <= bottom + 0.5, context + ' action was clipped: ' + action.title)
+      const hit = document.elementFromPoint((box.left + box.right) / 2, (box.top + box.bottom) / 2)
+      check(hit && action.contains(hit) && !action.disabled && Number(getComputedStyle(action).opacity) > 0,
+        context + ' action was not visible and clickable: ' + action.title)
+    }
+  }
+}
+
+async function testConsole() {
+  const rootNode = document.createElement('div')
+  document.body.append(rootNode)
+  const root = createRoot(rootNode)
+  const originalFetch = window.fetch
+  const originalMatch = window.matchMedia
+  const media = new EventTarget() as MediaQueryList
+  let dark = true
+  Object.defineProperty(media, 'matches', { get: () => dark })
+  window.matchMedia = query => query === '(prefers-color-scheme: dark)' ? media : originalMatch.call(window, query)
+  const sourceId = '00000000-0000-4000-8000-000000000001'
+  const branchId = '00000000-0000-4000-8000-000000000002'
+  const originalTurn = { user: 'Fixture prompt', user_at: 50, reply: 'Original response', reply_at: 60, model: 'mock', thinking: 'Original thought' }
+  const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [originalTurn], estimated_context_tokens: 7 }
+  const branch = { ...source, session_id: branchId, title: 'Branch session', turns: [] as typeof source.turns }
+  const longSessions = [
+    { ...source, session_id: '00000000-0000-4000-8000-000000000003', title: 'Regular ' + '超长标题'.repeat(22) },
+    { ...source, session_id: '00000000-0000-4000-8000-000000000004', title: 'Project ' + 'LongTitle'.repeat(10), workspace: 'fixture-project' },
+  ].map(item => ({ ...item, model: 'offline/' + 'LongModelName'.repeat(30) }))
+  let branchCount = 0
+  let generated: { session_id?: string; prompt?: string } = {}
+  const fixtureResponse = (value: unknown) => Response.json(value)
+  window.fetch = async (input, init) => {
+    const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : new URL(input.url).pathname
+    if (path === '/healthz' || path === '/local/colab-health') return fixtureResponse({ phase: 'idle' })
+    if (path === '/local/provider-settings') return fixtureResponse({ providers: [], native_models: ['mock'] })
+    if (path === '/local/pi-workspace') return fixtureResponse({ name: null, path: null })
+    if (path === '/v1/agent/sessions/archived') return fixtureResponse({ sessions: [] })
+    if (path === '/v1/agent/sessions') return fixtureResponse({ sessions: [...(branchCount ? [branch, source] : [source]), ...longSessions] })
+    if (path.endsWith('/' + sourceId + '/fork')) {
+      const body = JSON.parse(String(init?.body))
+      check(init?.method === 'POST' && body.turn_index === 0 && body.user_at === 50, 'Fork is not bound to the selected source turn')
+      branchCount++
+      branch.turns = []
+      return fixtureResponse(branch)
+    }
+    if (path === '/v1/agent/sessions/' + sourceId) {
+      if (init?.method === 'PATCH') Object.assign(source, JSON.parse(String(init.body)))
+      return fixtureResponse(source)
+    }
+    if (path === '/v1/agent/sessions/' + branchId) return fixtureResponse(branch)
+    if (path === '/v1/agent/chat') {
+      generated = JSON.parse(String(init?.body))
+      check(generated.session_id === branchId, 'Replay reached the original session')
+      branch.turns = [{ ...originalTurn, user: generated.prompt ?? '', reply: 'Branch response' }]
+      const delta = { choices: [{ delta: { content: 'Branch response' } }] }
+      return new Response('data: ' + JSON.stringify(delta) + '\n\ndata: [DONE]\n\n', {
+        headers: { 'Content-Type': 'text/event-stream' },
+      })
+    }
+    return originalFetch(input, init)
+  }
+  history.replaceState(null, '', '/model-settings?tab=chat')
+  sessionStorage.setItem('prism.pi-session', sourceId)
+  const click = async (read: () => HTMLElement | null | undefined, label: string) =>
+    (await waitFor(read, label)).click()
+  const button = (text: string) => Array.from(document.querySelectorAll('button'))
+    .find(item => item.textContent?.trim() === text && !item.disabled)
+  const fill = (field: HTMLInputElement | HTMLTextAreaElement, text: string) => {
+    const prototype = field instanceof HTMLInputElement ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype
+    Object.getOwnPropertyDescriptor(prototype, 'value')?.set?.call(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  try {
+    root.render(createElement(App))
+    await waitFor(() => location.pathname === '/chat', 'Legacy chat URL did not canonicalize')
+    await waitFor(() => rootNode.textContent?.includes('Original response'), 'Stored session did not load')
+    await click(() => rootNode.querySelector('[aria-label="外观与对比度设置"]'), 'Appearance menu missing')
+    await click(() => button('跟随系统'), 'System option missing')
+    await waitFor(() => document.documentElement.dataset.theme === 'dark', 'System dark did not apply')
+    check(localStorage.getItem('prism.theme') === 'system', 'System choice was not persisted')
+    dark = false
+    media.dispatchEvent(Object.assign(new Event('change'), { matches: false }))
+    await waitFor(() => document.documentElement.dataset.theme === 'light', 'System scheme changes were not followed')
+    await click(() => rootNode.querySelector('[aria-label="外观与对比度设置"]'), 'Appearance menu missing')
+    if (!rootNode.querySelector('.session-rail:not(.is-collapsed)')) {
+      await click(() => rootNode.querySelector('[aria-label="展开会话侧栏"]'), 'Session rail trigger missing')
+    }
+    const rail = await waitFor(() => {
+      const candidate = rootNode.querySelector<HTMLElement>('.session-rail:not(.is-collapsed)')
+      return candidate && Math.abs(candidate.getBoundingClientRect().width - 256) < 0.25 ? candidate : null
+    }, 'Session rail did not open to 256px')
+    const regular = await waitFor(() => rail.querySelector<HTMLElement>('.session-date-group .session-row:has([aria-label^="重命名 Regular "])'), 'Long regular session missing')
+    const workspace = await waitFor(() => rail.querySelector<HTMLElement>('.rail-project-sessions .session-row:has([aria-label^="重命名 Project "])'), 'Long workspace session missing')
+    checkSessionRail(rail, [regular, workspace])
+    await click(() => rootNode.querySelector('[aria-label="置顶"]'), 'Pin action missing')
+    await waitFor(() => rootNode.querySelector('[aria-label="置顶会话"]'), 'Pinned session did not move to the pinned section')
+    const search = rootNode.querySelector<HTMLInputElement>('input[aria-label="搜索会话"]')!
+    fill(search, 'missing search fixture')
+    await waitFor(() => rootNode.textContent?.includes('没有匹配的会话'), 'Session search did not filter')
+    fill(search, 'sample')
+    await click(() => rootNode.querySelector('[aria-label="重命名 Sample session"]'), 'Rename action missing')
+    const title = await waitFor(() => document.querySelector<HTMLInputElement>('input[aria-label="会话标题"]'), 'Rename dialog missing')
+    fill(title, 'Renamed fixture')
+    await click(() => button('保存'), 'Rename save missing')
+    await waitFor(() => source.title === 'Renamed fixture', 'Rename did not send the patch')
+    fill(search, '')
+    await click(() => rootNode.querySelector('[aria-label="重新生成"]'), 'Regenerate action missing')
+    await click(() => button('创建分支并发送'), 'Branch confirmation missing')
+    await waitFor(() => rootNode.textContent?.includes('Branch response'), 'Regenerated answer did not appear')
+    check(branchCount === 1 && generated.prompt === originalTurn.user, 'Regenerate failed to replay the original prompt')
+    check(source.turns[0].reply === 'Original response', 'Original session was mutated')
+    if (!rootNode.querySelector('.session-rail:not(.is-collapsed)')) {
+      await click(() => rootNode.querySelector('[aria-label="展开会话侧栏"]'), 'Session rail trigger missing after branching')
+    }
+    await click(() => Array.from(rootNode.querySelectorAll<HTMLButtonElement>('.session-item'))
+      .find(item => !item.disabled && item.textContent?.includes('Renamed fixture')), 'Original session cannot be reopened')
+    await waitFor(() => rootNode.textContent?.includes('Original response'), 'Original answer was not still available')
+    await click(() => rootNode.querySelector('[aria-label="编辑重发"]'), 'Edit and resend action missing')
+    const draft = await waitFor(() => document.querySelector<HTMLTextAreaElement>('textarea[aria-label="编辑后的消息"]'), 'Edit and resend dialog missing')
+    fill(draft, 'Edited fixture prompt')
+    await click(() => button('创建分支并发送'), 'Edited branch confirmation missing')
+    await waitFor(() => generated.prompt === 'Edited fixture prompt', 'Edited prompt did not reach the new branch')
+    check(branchCount === 2 && source.turns[0].user === 'Fixture prompt', 'Edit and resend modified the source')
+    await click(() => button('导出 Markdown'), 'Markdown export action missing')
+    await waitFor(() => document.querySelector('[role="dialog"] input[type="checkbox"]'), 'Export options missing')
+  } finally {
+    root.unmount()
+    rootNode.remove()
+    window.fetch = originalFetch
+    window.matchMedia = originalMatch
+    sessionStorage.removeItem('prism.pi-session')
+  }
 }
 
 async function test() {
@@ -44,6 +213,18 @@ async function test() {
   })
   check(markdown.querySelector('a')?.href === resource, 'Markdown image must become an explicit link')
   check(!markdown.querySelector('img'), 'Markdown image is still an automatic fetch')
+  const fence = String.fromCharCode(96).repeat(3)
+  const literal = 'const illustrativeMarkup = "<img src=' + resource + '>";'
+  markdownRoot.render(createElement(MarkdownMessage, { content: [fence + 'typescript', literal, fence].join('\n') }))
+  await waitFor(() => markdown.querySelector('.hljs-keyword'), 'Offline syntax tokens did not load')
+  check(markdown.querySelector('pre code')?.textContent === literal, 'Highlighted code changed the source')
+  check(!markdown.querySelector('img'), 'Highlighted source became a live element')
+  const wrap = markdown.querySelector<HTMLButtonElement>('[aria-label="代码自动换行"]')!
+  wrap.click()
+  const wrapped = await waitFor(() => markdown.querySelector('.md-pre.is-wrapped code'), 'Code wrap did not turn on')
+  check(getComputedStyle(wrapped).whiteSpace === 'pre-wrap', 'Code wrap styling did not apply')
+  wrap.click()
+  await waitFor(() => !markdown.querySelector('.md-pre.is-wrapped'), 'Horizontal scroll did not return')
   markdownRoot.unmount()
 
   const note = `<!doctype html><html><head><style>.fixture{background-image:url("${resource}")}</style></head><body>
@@ -78,7 +259,16 @@ async function test() {
     // Engines can either omit unavailable network images or reject the diagram.
   }
 
-  summary.textContent = 'static HTML and SVG, opaque frame, Mermaid line break, external resources'
+  const diagram = [fence + 'mermaid', 'flowchart TD', 'A --> B', fence].join('\n')
+  const turn = { user: 'Sample prompt', user_at: 1000, reply: diagram, reply_at: 1010, model: 'local/model', thinking: 'Optional rationale' }
+  const plainExport = conversationMarkdown([turn])
+  check(plainExport.includes(diagram) && plainExport.includes('local/model'), 'Export lost Mermaid source or model')
+  check(plainExport.includes('1970') && !plainExport.includes('Optional rationale'), 'Export lost timestamps or included thought by default')
+  check(conversationMarkdown([turn], true).includes('<details>'), 'Optional thought is not folded')
+  html.remove()
+  svgFrame.remove()
+  await testConsole()
+  summary.textContent = 'static previews, Mermaid, offline highlights, wrap, system theme, session rail, branch and export'
   document.body.dataset.status = 'passed'
 }
 
