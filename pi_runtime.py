@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -336,6 +337,7 @@ async def _completion_frames(client, gateway, payload, headers, clock):
 class _TurnClock:
     deadline: float
     file_operations: int = 0
+    turn_id: str | None = None
 
     def remaining(self):
         return max(0, self.deadline - anyio.current_time())
@@ -424,6 +426,7 @@ class _ToolResult:
     proposal: dict | None = None
     decision: dict | None = None
     auto_edit: dict | None = None
+    checkpoint: dict | None = None
     returncode: int | None = None
     timed_out: bool | None = None
 
@@ -499,22 +502,49 @@ async def _file_frames(
                     session, anyio.current_time() + _approval_timeout
                 )
                 _active_approvals[identifier] = pending
+
+        def apply(approve):
+            def record(snapshot):
+                undo_id = store.record_undo(
+                    session,
+                    workspace=str(workspace),
+                    turn_id=clock.turn_id,
+                    operation=proposal["operation"],
+                    diff=proposal["diff"],
+                    **snapshot,
+                )
+                result.checkpoint = {
+                    "turn_id": clock.turn_id,
+                    "undo_id": undo_id,
+                    "path": snapshot["path"],
+                    "operation": proposal["operation"],
+                    "diff": proposal["diff"],
+                    "undone": False,
+                }
+
+            return pi_edits.decide(
+                identifier,
+                session,
+                approve,
+                checkpoint=(
+                    record
+                    if store is not None and clock.turn_id and name != "delete"
+                    else None
+                ),
+            )
+
         if auto:
-            undo_ids = []
-
-            def apply():
-                def record(snapshot):
-                    undo_ids.append(
-                        store.record_undo(session, workspace=str(workspace), **snapshot)
-                    )
-
-                return pi_edits.decide(identifier, session, True, record_undo=record)
-
             with anyio.CancelScope(shield=True):
-                status = await anyio.to_thread.run_sync(apply)
+                status = await anyio.to_thread.run_sync(apply, True)
                 result.set("ok", "The change was written to disk using auto-edit.")
-            result.auto_edit = {**proposal, "status": status, "undo_id": undo_ids[0]}
+            result.auto_edit = {
+                **proposal,
+                **(result.checkpoint or {}),
+                "status": status,
+            }
             yield _frame({"pi_auto_edit": result.auto_edit})
+            if result.checkpoint:
+                yield _frame({"pi_checkpoint": result.checkpoint})
             return
         result.proposal = {**proposal, "timeout_seconds": _approval_timeout}
         async with aclosing(_approval_frames(proposal, pending, clock)) as frames:
@@ -523,9 +553,7 @@ async def _file_frames(
         if pending.result is None:
             with anyio.CancelScope(shield=True):
                 try:
-                    status = await anyio.to_thread.run_sync(
-                        pi_edits.decide, identifier, session, pending.approve
-                    )
+                    status = await anyio.to_thread.run_sync(apply, pending.approve)
                 except (OSError, ValueError) as error:
                     pending.finish("failed", _file_error(error))
                 else:
@@ -535,6 +563,8 @@ async def _file_frames(
                 )
         result.decision = {"id": identifier, **pending.result}
         yield _frame({"pi_edit_result": result.decision})
+        if result.checkpoint:
+            yield _frame({"pi_checkpoint": result.checkpoint})
         if pending.result["status"] == "expired":
             raise _GatewayError(pending.result["message"])
     finally:
@@ -635,8 +665,66 @@ async def _command_frames(workspace, session, args, clock, result):
         await _release_approval(identifier)
 
 
+async def shutdown_mcp():
+    module = sys.modules.get("mcp_client")
+    if module is not None:
+        await module.shutdown()
+
+
+async def _mcp_frames(workspace, session, tool, args, clock, result):
+    import mcp_client
+
+    arguments = mcp_client.prepare(workspace, args)
+    identifier = str(uuid4())
+    proposal = {
+        "id": identifier,
+        "operation": "mcp",
+        "risk": tool.server.risk,
+        "workspace": str(workspace),
+        "path": "",
+        "diff": "",
+        "command": f"{tool.server.name} / {tool.name}\n"
+        + json.dumps(arguments, ensure_ascii=False, indent=2),
+    }
+    pending = _ActiveApproval(session, anyio.current_time() + _approval_timeout)
+    _active_approvals[identifier] = pending
+    result.proposal = {**proposal, "timeout_seconds": _approval_timeout}
+    try:
+        async with aclosing(_approval_frames(proposal, pending, clock)) as frames:
+            async for frame in frames:
+                yield frame
+        if pending.result is not None:
+            result.set("error", pending.result.get("message") or "MCP 工具审批超时。")
+        elif not pending.approve:
+            pending.finish("rejected")
+            result.set("rejected", "用户拒绝了本次 MCP 工具调用。")
+        else:
+            try:
+                with anyio.fail_after(clock.remaining()):
+                    ok, output = await mcp_client.call(tool, workspace, arguments)
+            except (
+                OSError,
+                ValueError,
+                TimeoutError,
+                anyio.BrokenResourceError,
+                anyio.ClosedResourceError,
+            ):
+                reason = "MCP 工具执行失败或超时。"
+                pending.finish("failed", reason)
+                result.set("error", reason)
+            else:
+                pending.finish(
+                    "executed" if ok else "failed", None if ok else "MCP 工具报告失败。"
+                )
+                result.set("ok" if ok else "error", output)
+        result.decision = {"id": identifier, **pending.result}
+        yield _frame({"pi_edit_result": result.decision})
+    finally:
+        await _release_approval(identifier)
+
+
 async def _tool_frames(
-    workspace, session, call, allowed, permission, store, clock, result
+    workspace, session, call, allowed, permission, store, clock, result, mcp_tools=None
 ):
     name = call["function"]["name"]
     if workspace is None or name not in allowed:
@@ -668,6 +756,12 @@ async def _tool_frames(
             ) as frames:
                 async for frame in frames:
                     yield frame
+        elif mcp_tools and name in mcp_tools:
+            async with aclosing(
+                _mcp_frames(workspace, session, mcp_tools[name], args, clock, result)
+            ) as frames:
+                async for frame in frames:
+                    yield frame
         else:
             with anyio.fail_after(clock.remaining()):
                 value = await agent_tools.execute_read_tool(workspace, name, args)
@@ -687,7 +781,16 @@ def _tool_message(call, result):
 
 
 async def _tool_round(
-    workspace, session, answer, allowed, permission, store, clock, history, model
+    workspace,
+    session,
+    answer,
+    allowed,
+    permission,
+    store,
+    clock,
+    history,
+    model,
+    mcp_tools=None,
 ):
     calls = answer["tool_calls"]
     results = [_ToolResult() for _ in calls]
@@ -696,7 +799,15 @@ async def _tool_round(
         for call, result in zip(calls, results):
             async with aclosing(
                 _tool_frames(
-                    workspace, session, call, allowed, permission, store, clock, result
+                    workspace,
+                    session,
+                    call,
+                    allowed,
+                    permission,
+                    store,
+                    clock,
+                    result,
+                    mcp_tools,
                 )
             ) as frames:
                 async for frame in frames:
@@ -944,6 +1055,7 @@ async def _synthesize_final_answer(
 async def _events(request, gateway, key, workspace, store, image_input):
     session = str(request.session_id)
     model, permission = request.model, request.workspace_permission
+    turn_id = str(uuid4()) if workspace is not None and store is not None else None
     try:
         input_messages = request.input_messages
         latest_input = input_messages[-1]
@@ -977,6 +1089,8 @@ async def _events(request, gateway, key, workspace, store, image_input):
                 if not saved and legacy[:-1]:
                     store.append_messages(session, legacy[:-1], ui={"model": model})
                 ui = {"model": model}
+                if turn_id:
+                    ui["turn_id"] = turn_id
                 if request.read_workflow is not None:
                     ui["user"] = latest_input.content
                 store.append_messages(session, [latest], ui=ui)
@@ -1020,13 +1134,37 @@ async def _events(request, gateway, key, workspace, store, image_input):
             if workspace is not None and request.read_workflow is None
             else []
         )
+        mcp_tools = None
+        if workspace is not None and request.read_workflow is None:
+            config = os.getenv("MCP_SERVERS_CONFIG", "").strip()
+            if config:
+                import mcp_client
+
+                try:
+                    with anyio.fail_after(12):
+                        mcp_tools = await mcp_client.discover(config, workspace)
+                except (
+                    OSError,
+                    ValueError,
+                    TypeError,
+                    TimeoutError,
+                    anyio.BrokenResourceError,
+                    anyio.ClosedResourceError,
+                ):
+                    yield _frame(
+                        {
+                            "pi_notice": "本轮无法加载可选 MCP 工具，请检查本机配置和服务状态。"
+                        }
+                    )
+                if mcp_tools:
+                    definitions.extend(tool.definition for tool in mcp_tools.values())
         allowed = {tool["function"]["name"] for tool in definitions}
         headers = {"X-Session-Id": session, "X-Pi-Reasoning": "1"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
         if workspace is not None and permission != "read_only":
             headers["X-Pi-Workspace-Write"] = "1"
-        clock = _TurnClock(anyio.current_time() + _active_timeout)
+        clock = _TurnClock(anyio.current_time() + _active_timeout, turn_id=turn_id)
         usage = _Usage()
         system_messages = [{"role": "system", "content": system}] if system else []
         base_body = {
@@ -1124,6 +1262,7 @@ async def _events(request, gateway, key, workspace, store, image_input):
                         clock,
                         history,
                         model,
+                        mcp_tools,
                     )
                 ) as tools:
                     async for frame in tools:

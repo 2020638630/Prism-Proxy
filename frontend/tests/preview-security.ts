@@ -86,8 +86,11 @@ async function testConsole() {
   const sourceId = '00000000-0000-4000-8000-000000000001'
   const branchId = '00000000-0000-4000-8000-000000000002'
   const originalTurn = { user: 'Fixture prompt', user_at: 50, reply: 'Original response', reply_at: 60, model: 'mock', thinking: 'Original thought' }
-  const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [originalTurn], estimated_context_tokens: 7 }
-  const branch = { ...source, session_id: branchId, title: 'Branch session', turns: [] as typeof source.turns }
+  const turnId = '00000000-0000-4000-8000-000000000005'
+  const change = { undo_id: 'checkpoint-fixture', path: 'fixture.txt', operation: 'edit', diff: '-original\n+changed', undone: false }
+  const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [{ ...originalTurn, turn_id: turnId, changes: [change] }], estimated_context_tokens: 7 }
+  const branch = { ...source, session_id: branchId, title: 'Branch session', turns: [] as (typeof originalTurn)[] }
+  let rollbackCalls = 0
   const longSessions = [
     { ...source, session_id: '00000000-0000-4000-8000-000000000003', title: 'Regular ' + '超长标题'.repeat(22) },
     { ...source, session_id: '00000000-0000-4000-8000-000000000004', title: 'Project ' + 'LongTitle'.repeat(10), workspace: 'fixture-project' },
@@ -102,6 +105,15 @@ async function testConsole() {
     if (path === '/local/pi-workspace') return fixtureResponse({ name: null, path: null })
     if (path === '/v1/agent/sessions/archived') return fixtureResponse({ sessions: [] })
     if (path === '/v1/agent/sessions') return fixtureResponse({ sessions: [...(branchCount ? [branch, source] : [source]), ...longSessions] })
+    if (path === '/v1/agent/sessions/' + sourceId + '/turns/' + turnId + '/rollback') {
+      const body = JSON.parse(String(init?.body))
+      check(init?.method === 'POST' && body.path === change.path, 'Checkpoint is not bound to the selected file and turn')
+      if (++rollbackCalls === 1) return Response.json({
+        error: { code: 409, type: 'rollback_conflict', message: '检测到冲突：fixture.txt', conflicts: [change.path] },
+      }, { status: 409 })
+      change.undone = true
+      return fixtureResponse({ status: 'rolled_back', paths: [change.path], undo_ids: [change.undo_id] })
+    }
     if (path.endsWith('/' + sourceId + '/fork')) {
       const body = JSON.parse(String(init?.body))
       check(init?.method === 'POST' && body.turn_index === 0 && body.user_at === 50, 'Fork is not bound to the selected source turn')
@@ -140,6 +152,16 @@ async function testConsole() {
     root.render(createElement(App))
     await waitFor(() => location.pathname === '/chat', 'Legacy chat URL did not canonicalize')
     await waitFor(() => rootNode.textContent?.includes('Original response'), 'Stored session did not load')
+    await click(() => button('本轮改动（1 个文件）'), 'Checkpoint entry missing')
+    await click(() => document.querySelector('.checkpoint-file summary'), 'Checkpoint file not expandable')
+    await waitFor(() => document.querySelector('.checkpoint-file')?.textContent?.includes('+changed'), 'Per-file diff missing')
+    await click(() => button('撤销此文件'), 'Single-file rollback action missing')
+    await click(() => button('确认回滚'), 'Rollback confirmation missing')
+    await waitFor(() => document.querySelector('[role="dialog"]')?.textContent?.includes('检测到冲突：fixture.txt'), 'Rollback conflict did not retain the file name')
+    await click(() => button('确认回滚'), 'Rollback could not be retried')
+    await waitFor(() => document.querySelector('.checkpoint-file summary')?.textContent?.includes('已回滚'), 'Rollback did not update the file state')
+    check(rollbackCalls === 2, 'Unexpected rollback submission count')
+    await click(() => document.querySelector('[role="dialog"] [aria-label="关闭"]'), 'Checkpoint drawer close missing')
     await click(() => rootNode.querySelector('[aria-label="外观与对比度设置"]'), 'Appearance menu missing')
     await click(() => button('跟随系统'), 'System option missing')
     await waitFor(() => document.documentElement.dataset.theme === 'dark', 'System dark did not apply')

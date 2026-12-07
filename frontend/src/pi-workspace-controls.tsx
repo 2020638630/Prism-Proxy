@@ -9,11 +9,13 @@ export type Workspace = { name: string; path: string; instructions_file?: string
 export type WorkspacePermission = 'read_only' | 'ask' | 'auto_edit'
 export type EditProposal = {
   id: string; path?: string; workspace: string; diff?: string
-  operation?: 'edit' | 'create' | 'delete' | 'command'
+  operation?: 'edit' | 'create' | 'delete' | 'command' | 'mcp'
+  risk?: 'write' | 'network'
   size?: number; timeout_seconds?: number; command?: string; suggested_prefix?: string | null
 }
 export type EditResult = { id: string; status: string; message?: string }
-export type AutoEdit = { undo_id: string; path: string; diff?: string; operation?: string; undone?: boolean; status?: string }
+export type AutoEdit = { undo_id: string; path: string; diff?: string; operation?: string; undone?: boolean; status?: string; turn_id?: string }
+export type CheckpointChange = AutoEdit & { turn_id?: string }
 
 type BrowseRoot = { name: string; path: string }
 type BrowseEntry = { name: string; path: string; is_repo: boolean }
@@ -351,6 +353,7 @@ export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permi
 
 function classifyRisk(proposal: EditProposal): 'read' | 'write' | 'network' | 'destructive' {
   if (proposal.operation === 'delete') return 'destructive'
+  if (proposal.operation === 'mcp') return proposal.risk === 'network' ? 'network' : 'write'
   if (proposal.operation === 'command') {
     const cmd = (proposal.command || '').toLowerCase()
     if (/\b(rm|del|erase|rmdir|rd|remove-item|format|format-volume|diskpart|shred|wipefs|unlink|truncate|drop|sudo|taskkill|stop-process)\b|git\s+(clean|reset\s+--hard|push\b[^\r\n]*--force)|\b(reg\s+delete|kill\s+-9|dd\s+.*\bof=)/.test(cmd)) return 'destructive'
@@ -418,10 +421,11 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
   }
 
   const deleting = proposal.operation === 'delete'
-  const command = proposal.operation === 'command'
+  const mcp = proposal.operation === 'mcp'
+  const command = proposal.operation === 'command' || mcp
   const inspection = proposal.diff || proposal.command || (deleting ? proposal.path : '')
-  const inspectTitle = proposal.diff ? 'Diff 审阅' : command ? '命令审阅' : '删除审阅'
-  const pendingTitle = command ? '等待命令执行审批' : deleting ? '等待删除文件审批' : proposal.operation === 'create' ? '等待新建文件审批' : '等待修改文件审批'
+  const inspectTitle = proposal.diff ? 'Diff 审阅' : mcp ? 'MCP 工具审阅' : command ? '命令审阅' : '删除审阅'
+  const pendingTitle = mcp ? '等待 MCP 工具审批' : command ? '等待命令执行审批' : deleting ? '等待删除文件审批' : proposal.operation === 'create' ? '等待新建文件审批' : '等待修改文件审批'
   const labels: Record<string, string> = {
     applied: '已写入', recycled: '已移到回收站', rejected: '已拒绝', expired: '审批已过期',
     failed: '操作失败', conflict: '文件已变化', cancelled: '审批已取消', executed: '命令已执行', approved: '已批准',
@@ -466,7 +470,7 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
         {confirmStep ? '确认执行高危操作' : command ? '仅本次允许' : deleting ? '允许移到回收站' : '批准写入'}
       </button>
       {confirmStep && <button type="button" className="btn-ghost-glass" disabled={busy} onClick={() => setConfirmStep(false)}>取消确认</button>}
-      {command && proposal.suggested_prefix && risk !== 'destructive' && (
+      {command && !mcp && proposal.suggested_prefix && risk !== 'destructive' && (
         <button type="button" className="btn-soft-glass" disabled={busy || expired} onClick={() => void decide(true, true)}>
           本会话允许 {proposal.suggested_prefix}
         </button>
@@ -504,7 +508,9 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
         </button>}
       </>}
 
-    {command && <div className="micro">命令在本机以代理进程的权限运行。{risk === 'destructive' ? '检测到破坏性命令，已降级允许按钮并需二次确认。' : ''}</div>}
+    {mcp
+      ? <div className="micro">本机 MCP 服务会接收上方参数。本次审批仅批准这一次调用。</div>
+      : command && <div className="micro">命令在本机以代理进程的权限运行。{risk === 'destructive' ? '检测到破坏性命令，已降级允许按钮并需二次确认。' : ''}</div>}
     {actionTarget ? createPortal(<div className={stateClass} data-risk={risk}>
       <div className="approval-head"><strong>{title} · {riskLabel}</strong>{countdown}</div>{actions}
     </div>, actionTarget) : actions}
@@ -555,4 +561,72 @@ export function AutoEditReview({ edit, sessionId, gatewayKey, active, onUndo, on
     </div>
     {error && <Notice>{error}</Notice>}
   </div>
+}
+
+
+export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, active, onRollback, onClose }: {
+  changes: CheckpointChange[]; turnId: string; sessionId: string; gatewayKey: string; active: boolean
+  onRollback: (identifiers: string[]) => void; onClose: () => void
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [confirm, setConfirm] = useState<{ path?: string }>()
+  const files = new Map<string, CheckpointChange[]>()
+  for (const change of changes) {
+    const list = files.get(change.path) ?? []
+    list.push(change)
+    files.set(change.path, list)
+  }
+  const available = changes.some(change => !change.undone)
+
+  async function rollback() {
+    if (!confirm || busy || active || !available) return
+    setError('')
+    setBusy(true)
+    try {
+      const result = await api<{ undo_ids: string[] }>(
+        `/v1/agent/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(turnId)}/rollback`,
+        {
+          method: 'POST', headers: chatHeaders(gatewayKey),
+          body: JSON.stringify(confirm.path ? { path: confirm.path } : {}),
+        },
+      )
+      setConfirm(undefined)
+      onRollback(result.undo_ids)
+    } catch (reason) {
+      setError(message(reason))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <Sheet size="lg" className="is-diff" title={`本轮改动（${files.size} 个文件）`}
+    description="查看各次文件改动。发现文件在回合后被修改时，回滚会列出冲突。"
+    onClose={() => { if (!busy) onClose() }}>
+    <div className="checkpoint-files">
+      {Array.from(files, ([path, items]) => (
+        <details key={path} className="checkpoint-file">
+          <summary>{path}{items.every(item => item.undone) ? ' · 已回滚' : ''}</summary>
+          {items.map(item => <div key={item.undo_id} className="checkpoint-diff">
+            <p className="micro">{item.undone ? '已回滚' : item.operation === 'create' ? '新建文件' : '修改文件'}</p>
+            <DiffBlock content={item.diff || '无逐行差异'} />
+          </div>)}
+          <button type="button" className="btn-soft-glass"
+            disabled={active || busy || items.every(item => item.undone)}
+            onClick={() => { setError(''); setConfirm({ path }) }}>撤销此文件</button>
+        </details>
+      ))}
+    </div>
+    {error && <Notice>{error}</Notice>}
+    <div className="checkpoint-actions">
+      {confirm ? <>
+        <span role="status">{confirm.path ? `确认恢复 ${confirm.path}？` : '确认回滚本轮剩余改动？'}</span>
+        <button type="button" className="button danger-filled" disabled={active || busy}
+          onClick={() => void rollback()}>{busy ? '正在回滚…' : '确认回滚'}</button>
+        <button type="button" className="btn-ghost-glass" disabled={busy}
+          onClick={() => setConfirm(undefined)}>取消</button>
+      </> : <button type="button" className="btn-soft-glass" disabled={active || busy || !available}
+        onClick={() => { setError(''); setConfirm({}) }}>一键回滚</button>}
+    </div>
+  </Sheet>
 }

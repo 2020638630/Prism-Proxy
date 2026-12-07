@@ -390,6 +390,7 @@ async def _lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await pi_runtime.shutdown_mcp()
         await run_in_threadpool(STUDIO_SHARE.shutdown)
         await run_in_threadpool(COLAB_RUNTIME.shutdown)
 
@@ -2691,6 +2692,51 @@ def pi_undo(undo_id: uuid.UUID, body: PiUndoRequest, request: Request):
     except OSError:
         return _err(
             "无法恢复文件，请检查工作区权限和文件状态。", 409, "invalid_request_error"
+        )
+
+
+class AgentRollbackRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str | None = Field(default=None, min_length=1, max_length=1024)
+
+
+@app.post("/v1/agent/sessions/{session_id}/turns/{turn_id}/rollback")
+def pi_rollback(
+    session_id: uuid.UUID,
+    turn_id: uuid.UUID,
+    request: Request,
+    body: AgentRollbackRequest | None = None,
+):
+    from pi_edits import RollbackConflict
+
+    if not _can_manage_providers(request):
+        return _err("Pi 回合回滚仅限本机同源控制台访问", 403)
+    try:
+        return JSONResponse(
+            SESSIONS.rollback(
+                session_id, turn_id, file_path=body.path if body else None
+            ),
+            headers={"Cache-Control": "no-store"},
+        )
+    except (KeyError, FileNotFoundError):
+        return _err("会话或回合不存在。", 404, "invalid_request_error")
+    except RollbackConflict as exc:
+        return JSONResponse(
+            {
+                "error": {
+                    "message": str(exc),
+                    "type": "rollback_conflict",
+                    "code": 409,
+                    "conflicts": list(exc.paths),
+                }
+            },
+            status_code=409,
+        )
+    except ValueError as exc:
+        return _err(str(exc), 409, "invalid_request_error")
+    except OSError:
+        return _err(
+            "无法回滚文件，请检查工作区权限和文件状态。", 409, "invalid_request_error"
         )
 
 

@@ -1,6 +1,7 @@
 """Review and commit Pi's proposed workspace changes."""
 
 import base64
+from contextlib import ExitStack
 from difflib import unified_diff
 import hashlib
 import os
@@ -13,12 +14,14 @@ from uuid import uuid4
 
 from agent_tools import (
     MAX_TEXT_BYTES,
+    _read_bytes,
     check_text_extension,
     decode_text,
     resolve_path,
     text_bytes,
 )
 import pi_recycle
+from local_paths import pin_directory
 
 _lock = Lock()
 _pending = {}
@@ -254,7 +257,7 @@ def _write_bytes(target, replacement, *, create=False):
             temporary.unlink(missing_ok=True)
 
 
-def decide(identifier, session, approve, *, record_undo=None):
+def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
     with _lock:
         pending = _pending.get(identifier)
         if pending is None or pending[1] != session:
@@ -284,6 +287,28 @@ def decide(identifier, session, approve, *, record_undo=None):
             original is not None and hashlib.sha256(original).digest() != original_hash
         ):
             raise ValueError("文件在审批前发生了变化，请重新生成修改。")
+        if checkpoint is not None:
+            with ExitStack() as stack:
+                path, folder = _checkpoint_target(
+                    root, name, stack, create_parents=create and make_parents
+                )
+                _publish_checkpoint_file(folder, path.name, original, replacement)
+                try:
+                    checkpoint(
+                        {
+                            "path": path.relative_to(root).as_posix(),
+                            "original_b64": (
+                                None
+                                if original is None
+                                else base64.b64encode(original).decode("ascii")
+                            ),
+                            "after_sha256": hashlib.sha256(replacement).hexdigest(),
+                        }
+                    )
+                except (OSError, ValueError):
+                    _publish_checkpoint_file(folder, path.name, replacement, original)
+                    raise
+            return "applied"
         if record_undo is not None:
             record_undo(
                 {
@@ -328,3 +353,183 @@ def undo(root, name, original_b64, after_sha256):
                 raise ValueError("撤销快照超过 256 KiB。")
             decode_text(original)
             _write_bytes(target, original)
+
+
+class RollbackConflict(ValueError):
+    def __init__(self, paths):
+        self.paths = tuple(dict.fromkeys(paths))
+        super().__init__("文件已发生变化，无法回滚：" + "、".join(self.paths))
+
+
+def _checkpoint_target(root, name, stack, *, create_parents=False):
+    path = resolve_path(root, name, allow_missing=True, write=True)
+    check_text_extension(path)
+    folder = stack.enter_context(pin_directory(root))
+    for part in path.parent.relative_to(root).parts:
+        try:
+            folder = stack.enter_context(folder.child(part))
+        except FileNotFoundError:
+            if not create_parents:
+                raise
+            folder.mkdir(part)
+            folder = stack.enter_context(folder.child(part))
+    return path, folder
+
+
+def _checkpoint_bytes(folder, name):
+    try:
+        content = _read_bytes(folder.path / name, _max_file, directory=folder)
+    except FileNotFoundError:
+        return None
+    decode_text(content)
+    return content
+
+
+def _publish_relative(folder, temporary, name, *, replace):
+    if os.name != "nt":
+        if replace:
+            os.replace(temporary, name, src_dir_fd=folder._fd, dst_dir_fd=folder._fd)
+        else:
+            os.link(
+                temporary,
+                name,
+                src_dir_fd=folder._fd,
+                dst_dir_fd=folder._fd,
+                follow_symlinks=False,
+            )
+        return
+    # Same handle-relative Windows rename primitive as local_paths, with an
+    # explicit replacement flag. The destination is a single checked leaf.
+    import local_paths as native
+
+    encoded = name.encode("utf-16-le", errors="surrogatepass")
+    offset = native._RenameHeader.name.offset
+    buffer = native.ctypes.create_string_buffer(
+        max(native.ctypes.sizeof(native._RenameHeader), offset + len(encoded) + 2)
+    )
+    header = native._RenameHeader.from_buffer(buffer)
+    header.replace = replace
+    # A leaf-only name and NULL root address the opened file's own directory.
+    header.root_directory = None
+    header.name_length = len(encoded)
+    native.ctypes.memmove(
+        native.ctypes.addressof(buffer) + offset, encoded, len(encoded)
+    )
+    fd = native._win_fd(folder._handle, temporary, native._DELETE, directory=False)
+    try:
+        status = native._nt_set_information(
+            native.msvcrt.get_osfhandle(fd),
+            native.ctypes.byref(native._IoStatus()),
+            native.ctypes.byref(buffer),
+            native.ctypes.sizeof(buffer),
+            10,  # FileRenameInformation
+        )
+        if status < 0:
+            raise native.ctypes.WinError(native._status_error(status))
+    finally:
+        os.close(fd)
+
+
+def _publish_checkpoint_file(folder, name, expected, replacement):
+    if _checkpoint_bytes(folder, name) != expected:
+        raise RollbackConflict([name])
+    if replacement is None:
+        if expected is not None:
+            info = folder.stat(name)
+            if _checkpoint_bytes(folder, name) != expected:
+                raise RollbackConflict([name])
+            folder.unlink(name, expected=info)
+        return
+
+    temporary = ".pi-edit-" + uuid4().hex
+    fd = folder.open_write(temporary, exclusive=True)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            if expected is not None and os.name != "nt":
+                os.fchmod(file.fileno(), S_IMODE(folder.stat(name).st_mode))
+            file.write(replacement)
+            file.flush()
+            os.fsync(file.fileno())
+        if _checkpoint_bytes(folder, name) != expected:
+            raise RollbackConflict([name])
+        _publish_relative(folder, temporary, name, replace=expected is not None)
+    finally:
+        try:
+            info = folder.stat(temporary)
+        except FileNotFoundError:
+            pass
+        else:
+            folder.unlink(temporary, expected=info)
+
+
+def rollback_checkpoint(root, records, commit):
+    """Preflight all leaves, then publish each net restoration atomically."""
+    with _lock, ExitStack() as stack:
+        plans = {}
+        conflicts = []
+        for record in reversed(records):
+            name = record["path"]
+            try:
+                path, folder = _checkpoint_target(root, name, stack)
+                key = os.path.normcase(str(path))
+                current = (
+                    plans[key][3]
+                    if key in plans
+                    else _checkpoint_bytes(folder, path.name)
+                )
+                if (
+                    current is None
+                    or hashlib.sha256(current).hexdigest() != record["after_sha256"]
+                ):
+                    conflicts.append(name)
+                    continue
+                original = record["original_b64"]
+                restored = (
+                    None
+                    if original is None
+                    else base64.b64decode(original, validate=True)
+                )
+                if restored is not None:
+                    if len(restored) > _max_file:
+                        raise ValueError("回滚快照超过 256 KiB。")
+                    decode_text(restored)
+                initial = plans[key][2] if key in plans else current
+                plans[key] = (path, folder, initial, restored)
+            except (OSError, ValueError, RuntimeError):
+                conflicts.append(name)
+        if conflicts:
+            raise RollbackConflict(conflicts)
+
+        applied = []
+        for path, folder, initial, _ in plans.values():
+            try:
+                if _checkpoint_bytes(folder, path.name) != initial:
+                    conflicts.append(path.relative_to(root).as_posix())
+            except (OSError, ValueError):
+                conflicts.append(path.relative_to(root).as_posix())
+        if conflicts:
+            raise RollbackConflict(conflicts)
+        try:
+            for path, folder, initial, restored in plans.values():
+                try:
+                    _publish_checkpoint_file(folder, path.name, initial, restored)
+                except RollbackConflict as error:
+                    raise RollbackConflict(
+                        [path.relative_to(root).as_posix()]
+                    ) from error
+                applied.append((path, folder, initial, restored))
+            commit()
+        except (OSError, ValueError):
+            failed = []
+            for path, folder, initial, restored in reversed(applied):
+                try:
+                    _publish_checkpoint_file(folder, path.name, restored, initial)
+                except (OSError, ValueError):
+                    failed.append(path.relative_to(root).as_posix())
+            if failed:
+                raise ValueError(
+                    "无法恢复回滚前的状态，请检查：" + "、".join(failed)
+                ) from None
+            raise
+
+    return [path.relative_to(root).as_posix() for path, _, _, _ in plans.values()]

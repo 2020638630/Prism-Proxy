@@ -176,7 +176,19 @@ def _turns(records):
     turns = []
     model = ""
     calls = {}
-    undone = {record["undo_id"] for record in records if record["type"] == "undone"}
+    undone = _undone_ids(records)
+    changes = {}
+    for record in records:
+        if record["type"] == "undo" and record.get("turn_id"):
+            changes.setdefault(record["turn_id"], []).append(
+                {
+                    "undo_id": record["undo_id"],
+                    "path": record["path"],
+                    "operation": record["operation"],
+                    "diff": record["diff"],
+                    "undone": record["undo_id"] in undone,
+                }
+            )
     for record in records:
         if record["type"] == "meta":
             model = record["meta"].get("model", model)
@@ -202,6 +214,9 @@ def _turns(records):
                         "auto_edits": [],
                     }
                 )
+                if turn_id := ui.get("turn_id"):
+                    turns[-1]["turn_id"] = turn_id
+                    turns[-1]["changes"] = changes.get(turn_id, [])
                 if isinstance(message.get("content"), list):
                     attachments = []
                     for part in message["content"]:
@@ -274,6 +289,16 @@ def _turns(records):
             if item.get("undo_id") in undone:
                 item["undone"] = True
     return turns
+
+
+def _undone_ids(rows):
+    identifiers = set()
+    for row in rows:
+        if row["type"] == "undone":
+            identifiers.add(row["undo_id"])
+        elif row["type"] == "rollback":
+            identifiers.update(row["undo_ids"])
+    return identifiers
 
 
 class AgentSessionStore:
@@ -797,26 +822,104 @@ class AgentSessionStore:
             self._append(path, boundary, "compact", model=model, summary=summary)
         return self.get(session_id)
 
-    def record_undo(self, session_id, *, path, workspace, original_b64, after_sha256):
+    def record_undo(
+        self,
+        session_id,
+        *,
+        path,
+        workspace,
+        original_b64,
+        after_sha256,
+        turn_id=None,
+        operation=None,
+        diff="",
+    ):
         journal = self._path(session_id)
         workspace = str(Path(workspace).resolve(strict=True))
         undo_id = str(uuid4())
-        with self._lock:
-            rows, boundary = self._read(journal)
+        checkpoint = (
+            {"turn_id": _uuid(turn_id), "operation": operation, "diff": diff}
+            if turn_id
+            else {}
+        )
+        with self._lock, pin_directory(self.root) as root:
+            info = root.stat(journal.name)
+            rows, boundary = self._read(journal, directory=root, expected=info)
             if _metadata(rows)["workspace"] != workspace:
                 raise ValueError("撤销记录与会话工作区不匹配。")
+            if checkpoint and not any(
+                row.get("ui", {}).get("turn_id") == checkpoint["turn_id"]
+                and any(m["role"] == "user" for m in _message_records(row))
+                for row in rows
+            ):
+                raise ValueError("回合不存在。")
             self._append(
                 journal,
                 boundary,
                 "undo",
+                directory=root,
+                expected=info,
                 undo_id=undo_id,
                 path=path,
                 workspace=workspace,
                 existed=original_b64 is not None,
                 original_b64=original_b64,
                 after_sha256=after_sha256,
+                **checkpoint,
             )
         return undo_id
+
+    def rollback(self, session_id, turn_id, *, file_path=None):
+        from pi_edits import rollback_checkpoint
+
+        turn_id = _uuid(turn_id)
+        journal = self._path(session_id)
+        with self.turn(session_id), pin_directory(self.root) as root:
+            with self._lock:
+                try:
+                    revision = root.stat(journal.name)
+                except FileNotFoundError as error:
+                    raise KeyError("会话不存在。") from error
+                rows, boundary = self._read(journal, directory=root, expected=revision)
+                if not any(row.get("ui", {}).get("turn_id") == turn_id for row in rows):
+                    raise KeyError("回合不存在。")
+                workspace = _metadata(rows).get("workspace")
+                undone = _undone_ids(rows)
+                records = [
+                    row
+                    for row in rows
+                    if row["type"] == "undo"
+                    and row.get("turn_id") == turn_id
+                    and row["undo_id"] not in undone
+                    and (file_path is None or row["path"] == file_path)
+                ]
+                if not records:
+                    raise ValueError("本回合没有可回滚的改动。")
+                if not workspace or any(
+                    row["workspace"] != workspace for row in records
+                ):
+                    raise ValueError("回滚记录与会话工作区不匹配。")
+            identifiers = [row["undo_id"] for row in records]
+
+            def commit():
+                with self._lock:
+                    self._append(
+                        journal,
+                        boundary,
+                        "rollback",
+                        directory=root,
+                        expected=revision,
+                        turn_id=turn_id,
+                        undo_ids=identifiers,
+                    )
+
+            files = rollback_checkpoint(Path(workspace), records, commit)
+        return {
+            "status": "rolled_back",
+            "turn_id": turn_id,
+            "paths": files,
+            "undo_ids": identifiers,
+        }
 
     def undo(self, session_id, undo_id):
         import pi_edits
@@ -824,8 +927,8 @@ class AgentSessionStore:
         undo_id = _uuid(undo_id)
         path = self._path(session_id)
         with self.turn(session_id):
-            with self._lock:
-                rows, _ = self._read(path)
+            with self._lock, pin_directory(self.root) as root:
+                rows, _ = self._read(path, directory=root)
                 record = next(
                     (
                         item
@@ -835,7 +938,11 @@ class AgentSessionStore:
                     ),
                     None,
                 )
-                if record is None or record["type"] != "undo":
+                if (
+                    record is None
+                    or record["type"] != "undo"
+                    or undo_id in _undone_ids(rows)
+                ):
                     raise ValueError("撤销记录不存在、已处理或不属于本会话。")
                 workspace = Path(record["workspace"])
                 if (
@@ -843,17 +950,32 @@ class AgentSessionStore:
                     or workspace.resolve(strict=True) != workspace
                 ):
                     raise ValueError("工作区路径已变化，请重新检查。")
+
             # File commits record their snapshot while holding the Pi file lock.
             # Keep the turn reservation but release the journal lock before taking that lock.
-            pi_edits.undo(
-                workspace,
-                record["path"],
-                record["original_b64"],
-                record["after_sha256"],
-            )
-            with self._lock:
-                _, boundary = self._read(path)
-                self._append(path, boundary, "undone", undo_id=undo_id)
+            def mark_undone():
+                with self._lock, pin_directory(self.root) as root:
+                    info = root.stat(path.name)
+                    _, boundary = self._read(path, directory=root, expected=info)
+                    self._append(
+                        path,
+                        boundary,
+                        "undone",
+                        directory=root,
+                        expected=info,
+                        undo_id=undo_id,
+                    )
+
+            if record.get("turn_id"):
+                pi_edits.rollback_checkpoint(workspace, [record], mark_undone)
+            else:
+                pi_edits.undo(
+                    workspace,
+                    record["path"],
+                    record["original_b64"],
+                    record["after_sha256"],
+                )
+                mark_undone()
         return {"status": "undone", "undo_id": undo_id, "path": record["path"]}
 
 

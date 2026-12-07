@@ -8,14 +8,14 @@ import { MermaidDiagram } from './mermaid-view'
 import { type Inventory, modelPlatforms } from './model-catalog'
 import { chatHeaders, GatewayKey, ModelCombobox } from './model-controls'
 import {
-  AutoEditReview, EditReview, WorkspaceBrowserSheet, WorkspaceControls,
+  AutoEditReview, CheckpointReview, EditReview, WorkspaceBrowserSheet, WorkspaceControls,
   normalizeWorkspacePath, removeWorkspaceFromStorage, saveWorkspaceToStorage, savedWorkspaces,
-  type AutoEdit, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
+  type AutoEdit, type CheckpointChange, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
 } from './pi-workspace-controls'
 import { DiffBlock, GlassSelect, Notice, Sheet, usePopoverDismiss } from './ui'
 
 type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string }
-type Turn = { user: string; user_at?: number; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
+type Turn = { user: string; user_at?: number; turn_id?: string; changes?: CheckpointChange[]; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
 type ChatMode = 'chat' | 'pi' | 'workspace'
 type ArchivedSessionSummary = AgentSessionSummary & { archive_version: string }
 type ArchivedPurgeTarget = Pick<ArchivedSessionSummary, 'session_id' | 'archive_version'>
@@ -23,7 +23,7 @@ type ArchivedPurgeTarget = Pick<ArchivedSessionSummary, 'session_id' | 'archive_
 type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission; updated_at?: number; created_at?: number; archived_at?: number; pinned?: boolean }
 type AgentSession = AgentSessionSummary & { turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
 type AgentUsage = { prompt_tokens?: number; estimated_context_tokens?: number }
-type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
+type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_checkpoint?: CheckpointChange; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
 
 const agentSessionKey = 'prism.pi-session'
 const effortLabels: Record<string, string> = { low: '低', medium: '中', high: '高', max: '最高' }
@@ -244,7 +244,7 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
         const frame = JSON.parse(data)
         if (frame.error) throw new Error(frame.error.message || '模型生成失败。')
         if (frame.pi_edit_result || frame.pi_auto_edit) resolvedEdit = true
-        if (frame.pi_tool || frame.pi_edit || frame.pi_edit_result || frame.pi_auto_edit || frame.pi_thinking || frame.pi_usage || frame.pi_notice) onAgentFrame(frame)
+        if (frame.pi_tool || frame.pi_edit || frame.pi_edit_result || frame.pi_auto_edit || frame.pi_checkpoint || frame.pi_thinking || frame.pi_usage || frame.pi_notice) onAgentFrame(frame)
         const choice = frame.choices?.[0]
         const text = choice?.delta?.content
         if (typeof text === 'string' && text) {
@@ -295,6 +295,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   const [savedSessionId, setSavedSessionId] = useState('')
   const [drawer, setDrawer] = useState<{ title: string; content: string; source?: string; description?: string; kind?: 'diff' | 'html' | 'mermaid'; proposalId?: string }>()
   const [drawerShowSource, setDrawerShowSource] = useState(false)
+  const [checkpointId, setCheckpointId] = useState<string>()
   const [approvalTarget, setApprovalTarget] = useState<HTMLDivElement | null>(null)
   const [isNarrow, setIsNarrow] = useState(() => window.matchMedia('(max-width: 1080px)').matches)
   const [paramsOpen, setParamsOpen] = useState(false)
@@ -734,12 +735,13 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
     const tools: ToolRun[] = []
     const edits: EditProposal[] = []
     const autoEdits: AutoEdit[] = []
+    const checkpoints: CheckpointChange[] = []
     const startedAt = Date.now() / 1000
     let thinking = ''
     let partial = ''
 
     function snapshot(reply: string, replyAt?: number): Turn {
-      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments: outgoingAttachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], thinking }
+      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments: outgoingAttachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], turn_id: checkpoints[0]?.turn_id, changes: [...checkpoints], thinking }
     }
     function update() {
       if (controller.current === active) setPendingTurn(snapshot(partial))
@@ -769,6 +771,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
           if (frame.pi_edit) edits.push(frame.pi_edit)
           if (frame.pi_edit_result) recordEditResult(frame.pi_edit_result)
           if (frame.pi_auto_edit) autoEdits.push(frame.pi_auto_edit)
+          if (frame.pi_checkpoint) checkpoints.push(frame.pi_checkpoint)
           if (frame.pi_thinking) thinking += frame.pi_thinking
           if (frame.pi_notice) setSessionNotice(frame.pi_notice)
           if (frame.pi_usage) setContextTokens(frame.pi_usage.estimated_context_tokens ?? frame.pi_usage.prompt_tokens ?? 0)
@@ -884,6 +887,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   const disabled = Boolean(pendingTurn) || sessionBusy || loadingAttachments
   const paramSummary = [mode === 'workspace' ? '工作区' : mode === 'chat' ? '临时直连' : '',
     reasoning_effort ? effortLabels[reasoning_effort] ?? reasoning_effort : ''].filter(Boolean).join(' · ') || '参数'
+  const selectedCheckpoint = turns.find(turn => turn.turn_id && turn.turn_id === checkpointId)
   const drawerProposalId = drawer?.proposalId
   const drawerResult = drawerProposalId ? editOutcomes[drawerProposalId] : undefined
   const drawerPending = Boolean(drawerProposalId && !drawerResult && pendingTurn?.edits?.some(edit => edit.id === drawerProposalId))
@@ -1128,7 +1132,14 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
                     actionTarget={proposal.id === drawerProposalId ? approvalTarget : null} />
                 ))}
 
-                {turn.auto_edits?.map(edit => (
+                {turn.turn_id && Boolean(turn.changes?.length) && (
+                  <button type="button" className="btn-soft-glass checkpoint-entry"
+                    onClick={() => { setDrawer(undefined); setCheckpointId(turn.turn_id) }}
+                    disabled={turn === pendingTurn || Boolean(pendingTurn)}>
+                    本轮改动（{new Set(turn.changes?.map(change => change.path)).size} 个文件）
+                  </button>
+                )}
+                {turn.auto_edits?.filter(edit => !edit.turn_id).map(edit => (
                   <AutoEditReview key={edit.undo_id} edit={edit} sessionId={sessionId} gatewayKey={key}
                     active={Boolean(pendingTurn)} onUndo={() => setSessionNotice(`已撤销 ${edit.path} 的修改。`)} onInspect={inspect} />
                 ))}
@@ -1388,6 +1399,17 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       </AlertDialog.Portal>
     </AlertDialog.Root>
 
+    {selectedCheckpoint?.turn_id && selectedCheckpoint.changes && (
+      <CheckpointReview changes={selectedCheckpoint.changes} turnId={selectedCheckpoint.turn_id}
+        sessionId={sessionId} gatewayKey={key} active={Boolean(pendingTurn) || sessionBusy}
+        onClose={() => setCheckpointId(undefined)} onRollback={ids => {
+          const applied = new Set(ids)
+          setTurns(previous => previous.map(turn => turn.turn_id === selectedCheckpoint.turn_id
+            ? { ...turn, changes: turn.changes?.map(change => applied.has(change.undo_id) ? { ...change, undone: true } : change) }
+            : turn))
+          setSessionNotice('已回滚所选改动。')
+        }} />
+    )}
     {drawer && (
       <Sheet size="lg" className={drawer.kind === 'diff' ? 'is-diff' : 'is-preview'} title={drawer.title} description={drawer.description || '按需审阅抽屉'} onClose={() => setDrawer(undefined)}>
         {drawer.kind === 'html' || drawer.kind === 'mermaid' ? (

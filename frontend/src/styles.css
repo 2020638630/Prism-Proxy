@@ -2120,3 +2120,24 @@ html[data-contrast="high"] .md-pre :is(.hljs-comment, .hljs-string) { font-style
 .session-dialog-form :is(input:not([type="checkbox"]), textarea) { width: 100%; min-width: 0; }
 .session-dialog-form .button { justify-self: end; }
 .export-thinking { display: flex; align-items: center; gap: 8px; }
+
+
+.checkpoint-entry { align-self: flex-start; }
+.checkpoint-files { display: grid; gap: 8px; min-width: 0; margin-block: 12px; }
+.checkpoint-file {
+  min-width: 0;
+  padding: 8px;
+  border: 1px solid var(--data-border);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+}
+.checkpoint-file > summary { cursor: pointer; font-weight: 600; }
+.checkpoint-diff { min-width: 0; margin-block: 8px; }
+.checkpoint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-block: 8px;
+  overflow-wrap: anywhere;
+}

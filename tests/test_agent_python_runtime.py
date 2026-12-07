@@ -486,3 +486,45 @@ def test_new_engineering_tools_use_read_dispatch_without_approval(
     assert all(
         body["messages"][0] == requests[0][1]["messages"][0] for _, body in requests
     )
+
+
+@pytest.mark.parametrize("permission", ["ask", "auto_edit"])
+def test_turn_checkpoints_include_only_applied_writes(
+    monkeypatch, tmp_path, permission
+):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    store = AgentSessionStore(tmp_path / "sessions")
+    session = str(uuid4())
+    requests = []
+    finish = (
+        _sse([{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}])
+        + "data: [DONE]\n\n"
+    )
+    _gateway(
+        monkeypatch,
+        iter(
+            [
+                _call(
+                    "write", "first", {"file_path": "fixture.txt", "content": "first"}
+                ),
+                _call(
+                    "write", "second", {"file_path": "fixture.txt", "content": "second"}
+                ),
+                finish,
+            ]
+        ),
+        requests,
+    )
+    frames = anyio.run(_turn, _request(session, permission), workspace, store, [])
+    changes = [frame["pi_checkpoint"] for frame in frames if "pi_checkpoint" in frame]
+    assert len(changes) == 2 and len({item["turn_id"] for item in changes}) == 1
+    assert [item["operation"] for item in changes] == ["create", "edit"]
+    detail = store.get(session)["turns"][-1]
+    assert detail["turn_id"] == changes[0]["turn_id"]
+    assert [item["undo_id"] for item in detail["changes"]] == [
+        item["undo_id"] for item in changes
+    ]
+    assert store.rollback(session, detail["turn_id"])["paths"] == ["fixture.txt"]
+    assert not (workspace / "fixture.txt").exists()
+    assert all(item["undone"] for item in store.get(session)["turns"][-1]["changes"])
