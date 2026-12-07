@@ -26,9 +26,9 @@ pub(crate) fn client() -> reqwest::Result<Client> {
         .build()
 }
 
-fn local_get(client: &Client, path: &str) -> reqwest::Result<Response> {
+fn local_get(client: &Client, origin: &str, path: &str) -> reqwest::Result<Response> {
     client
-        .get(format!("{ORIGIN}{path}"))
+        .get(format!("{origin}{path}"))
         .send()?
         .error_for_status()
 }
@@ -49,9 +49,13 @@ fn read_body(response: Response) -> Option<Vec<u8>> {
     ((body.len() as u64) <= MAX_RESPONSE).then_some(body)
 }
 
-fn json(client: &Client, path: &str) -> Option<Value> {
-    let response = local_get(client, path).ok()?;
+fn json_at(client: &Client, origin: &str, path: &str) -> Option<Value> {
+    let response = local_get(client, origin, path).ok()?;
     serde_json::from_slice(&read_body(response)?).ok()
+}
+
+fn json(client: &Client, path: &str) -> Option<Value> {
+    json_at(client, ORIGIN, path)
 }
 
 fn prism_health(health: &Value) -> bool {
@@ -67,13 +71,14 @@ fn prism_identity(schema: &Value) -> bool {
         && schema["paths"]["/local/colab-watchdog"]["get"].is_object()
 }
 
-fn readiness(client: &Client) -> Result<(), &'static str> {
-    if !json(client, "/healthz").is_some_and(|health| prism_health(&health))
-        || !json(client, "/openapi.json").is_some_and(|schema| prism_identity(&schema))
+fn readiness_at(client: &Client, origin: &str) -> Result<(), &'static str> {
+    if !json_at(client, origin, "/healthz").is_some_and(|health| prism_health(&health))
+        || !json_at(client, origin, "/openapi.json").is_some_and(|schema| prism_identity(&schema))
     {
         return Err("端口 4000 的服务无法确认为 Prism，未接管该进程。");
     }
-    let console = local_get(client, "/")
+    // `GET /` returns Prism service JSON; `/dashboard` serves the built SPA entry.
+    let console = local_get(client, origin, "/dashboard")
         .ok()
         .and_then(read_body)
         .and_then(|body| String::from_utf8(body).ok())
@@ -82,6 +87,10 @@ fn readiness(client: &Client) -> Result<(), &'static str> {
         return Err("Prism 网关在线，但控制台资源未就绪。请先构建 frontend。");
     }
     Ok(())
+}
+
+fn readiness(client: &Client) -> Result<(), &'static str> {
+    readiness_at(client, ORIGIN)
 }
 
 fn usable_root(path: &Path) -> bool {
@@ -182,6 +191,8 @@ pub(crate) fn watchdog(client: &Client) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn validates_prism_identity_and_does_not_accept_generic_health() {
@@ -198,5 +209,61 @@ mod tests {
                 "/local/colab-watchdog": {"get": {}}
             }
         })));
+    }
+
+    #[test]
+    fn readiness_probes_dashboard_spa_when_root_returns_service_json() {
+        fn serve(dashboard_status: &str, dashboard_body: &str) -> (String, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let status = dashboard_status.to_string();
+            let dash = dashboard_body.to_string();
+            let handle = thread::spawn(move || {
+                for _ in 0..3 {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    let path = line.split_whitespace().nth(1).unwrap_or("");
+                    let (code, ctype, body) = match path {
+                        "/healthz" => (
+                            "200 OK",
+                            "application/json",
+                            r#"{"ok":true,"limit_mode":"block","uptime":1}"#.to_string(),
+                        ),
+                        "/openapi.json" => (
+                            "200 OK",
+                            "application/json",
+                            r#"{"info":{"title":"Prism"},"paths":{"/healthz":{"get":{}},"/local/provider-settings":{"get":{}},"/local/colab-watchdog":{"get":{}}}}"#.to_string(),
+                        ),
+                        "/dashboard" => (status.as_str(), "text/html", dash.clone()),
+                        "/" => (
+                            "200 OK",
+                            "application/json",
+                            r#"{"service":"prism"}"#.to_string(),
+                        ),
+                        _ => ("404 Not Found", "text/plain", String::new()),
+                    };
+                    let reply = format!(
+                        "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+            (origin, handle)
+        }
+
+        let http = client().unwrap();
+        let (ok_origin, ok_server) = serve(
+            "200 OK",
+            "<!doctype html><div id=\"root\"></div><script src=\"/assets/app.js\"></script>",
+        );
+        assert_eq!(readiness_at(&http, &ok_origin), Ok(()));
+        ok_server.join().unwrap();
+
+        let (missing_origin, missing_server) =
+            serve("503 Service Unavailable", "<p>build frontend first</p>");
+        assert!(readiness_at(&http, &missing_origin).is_err());
+        missing_server.join().unwrap();
     }
 }
