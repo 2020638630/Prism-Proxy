@@ -440,5 +440,49 @@ def test_python_agent_read_only_refuses_unadvertised_write(monkeypatch, tmp_path
         "grep",
         "read",
         "tree",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "outline",
     }
     assert "不提供这个工具" in requests[1][1]["messages"][-1]["content"]
+
+
+@pytest.mark.parametrize("permission", ["read_only", "ask", "auto_edit"])
+def test_new_engineering_tools_use_read_dispatch_without_approval(
+    monkeypatch, tmp_path, permission
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "demo.py").write_text("def demo():\n    return 1\n", encoding="utf-8")
+    requests = []
+    calls = [
+        _call("git_status", "status", {}),
+        _call("git_diff", "diff", {"staged": False}),
+        _call("git_log", "log", {"limit": 2}),
+        _call("outline", "outline", {"path": "demo.py"}),
+    ]
+    finish = (
+        _sse([{"index": 0, "delta": {"content": "done"}, "finish_reason": "stop"}])
+        + "data: [DONE]\n\n"
+    )
+    _gateway(monkeypatch, iter([*calls, finish]), requests)
+    events = anyio.run(
+        _turn,
+        _request(str(uuid4()), permission),
+        workspace,
+        AgentSessionStore(tmp_path / "sessions"),
+    )
+    assert not any("pi_edit" in frame for frame in events)
+    assert [
+        (frame["pi_tool"], frame["status"]) for frame in events if "pi_tool" in frame
+    ] == [
+        ("git_status", "ok"),
+        ("git_diff", "ok"),
+        ("git_log", "ok"),
+        ("outline", "ok"),
+    ]
+    assert "1-2: def demo()" in requests[-1][1]["messages"][-1]["content"]
+    assert all(
+        body["messages"][0] == requests[0][1]["messages"][0] for _, body in requests
+    )

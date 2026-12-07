@@ -356,6 +356,16 @@ class PinnedDirectory:
             with os.scandir(self._fd) as entries:
                 yield entries
 
+    def process_directory(self):
+        """Refer to the pinned directory from an external read-only process."""
+        if self._fd is None:
+            return str(self.path), ()
+        for descriptor_root in (Path("/proc/self/fd"), Path("/dev/fd")):
+            candidate = descriptor_root / str(self._fd)
+            if candidate.is_dir():
+                return str(candidate), (self._fd,)
+        raise ValueError("当前系统无法将固定目录交给子进程。")
+
     def iter_names(self):
         with self.scandir() as entries:
             return [entry.name for entry in entries]

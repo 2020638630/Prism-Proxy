@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import os
+import shutil
+import subprocess
 import sys
 
 import anyio
@@ -143,23 +145,27 @@ def test_read_image_requires_valid_magic_and_capability(tmp_path):
             for tool in tools.tool_definitions(permission, **flags)
         }
 
-    assert names("read_only", recycle_available=True) == {
+    reads = {
         "tree",
         "find",
         "grep",
         "read",
+        "git_status",
+        "git_diff",
+        "git_log",
+        "outline",
     }
-    assert names("ask", image_capable=True, recycle_available=True) == {
-        "find",
-        "tree",
-        "grep",
-        "read",
-        "read_image",
-        "edit",
-        "write",
-        "delete",
-        "run_command",
-    }
+    assert names("read_only", recycle_available=True) == reads
+    for permission in ("ask", "auto_edit"):
+        assert names(
+            permission, image_capable=True, recycle_available=True
+        ) == reads | {
+            "read_image",
+            "edit",
+            "write",
+            "delete",
+            "run_command",
+        }
 
 
 def _fixture_file(root, name, content=""):
@@ -505,3 +511,230 @@ def test_pinned_directory_keeps_its_identity(tmp_path):
             original.mkdir()
             (original / "other.txt").touch()
         assert pinned.iter_names() == ["inside.txt"]
+
+
+@pytest.fixture
+def git_fixture(tmp_path):
+    if not shutil.which("git"):
+        pytest.skip("Git executable unavailable")
+    root = tmp_path / "repo"
+    root.mkdir()
+    exe = tools._version_executable("git --version", root)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith("GIT_")
+    }
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+    def git(*args):
+        return subprocess.run(
+            [
+                str(exe),
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                *args,
+            ],
+            env=env,
+            cwd=root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        ).stdout.strip()
+
+    git("init", "-q")
+    for name in (
+        "src/app.ts",
+        "src/data.txt",
+        ".env",
+        "nested/.env.example",
+        "nested/fixture.pem",
+    ):
+        _fixture_file(
+            root,
+            name,
+            (
+                "base content\n"
+                if name.startswith("src/")
+                else "private baseline marker\n"
+            ),
+        )
+    git("add", "--", ".")
+    tree = git("write-tree")
+    commit = git("commit-tree", tree, "-m", "Synthetic initial commit")
+    git("update-ref", "HEAD", commit)
+    return root, git
+
+
+def test_git_reads_real_status_staged_diff_and_log_without_private_content(git_fixture):
+    root, git = git_fixture
+    assert "没有可见改动" in tools._git_status(root)
+    _fixture_file(root, "src/app.ts", "staged source\n")
+    _fixture_file(root, "src/data.txt", "unstaged marker\n")
+    for name in (".env", "nested/.env.example", "nested/fixture.pem"):
+        _fixture_file(root, name, "private diff marker\n")
+    git("add", "--", "src/app.ts", ".env")
+    _fixture_file(root, ".git/info/exclude", "fixture-ignored.txt\n")
+    _fixture_file(root, "fixture-ignored.txt", "not shown\n")
+    index = (root / ".git/index").read_bytes()
+
+    status, cached, live = (
+        tools._git_status(root),
+        tools._git_diff(root, staged=True),
+        tools._git_diff(root),
+    )
+    assert "src/app.ts" in status and "src/data.txt" in status
+    assert "fixture-ignored.txt" not in status
+    assert "+staged source" in cached and "src/data.txt" not in cached
+    assert "+unstaged marker" in live and "src/app.ts" not in live
+    for value in (status, cached, live):
+        assert ".env" not in value and ".pem" not in value and "private" not in value
+    assert "+unstaged marker" in tools._git_diff(root, path="src/data.txt")
+    assert "unstaged marker" not in tools._git_diff(root, path="src/app.ts")
+    assert "Synthetic initial commit" in tools._git_log(root, limit=1, path="src")
+    assert "fixture@example.invalid" not in tools._git_log(root)
+    assert (root / ".git/index").read_bytes() == index
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "--upload-pack",
+        "--ext-diff",
+        "--output",
+        ".git/HEAD",
+        ".env.example",
+        "nested/fixture.pem",
+        "../outside",
+    ],
+)
+def test_git_rejects_flags_and_protected_path_arguments(tmp_path, path):
+    with pytest.raises(ValueError):
+        tools._git_diff(tmp_path, path=path)
+    with pytest.raises(ValueError):
+        tools._git_log(tmp_path, path=path)
+
+
+def test_git_tool_limits_and_non_repository_result(tmp_path):
+    for name in ("git_status", "git_diff", "git_log"):
+        assert "不是 Git 仓库" in anyio.run(tools.execute_read_tool, tmp_path, name, {})
+        with pytest.raises(ValueError, match="参数"):
+            anyio.run(tools.execute_read_tool, tmp_path, name, {"args": ["--ext-diff"]})
+    with pytest.raises(ValueError, match="布尔值"):
+        tools._git_diff(tmp_path, staged=1)
+    for value in (0, 31, True, "2"):
+        with pytest.raises(ValueError, match="1 至 30"):
+            tools._git_log(tmp_path, limit=value)
+
+
+def test_git_diff_truncates_utf8_and_ignores_external_driver_config(git_fixture):
+    root, git = git_fixture
+    _fixture_file(root, ".gitattributes", "*.txt diff=fixture\n")
+    git("config", "diff.fixture.command", "not-a-real-fixture-command")
+    git("config", "diff.fixture.textconv", "not-a-real-fixture-command")
+    _fixture_file(root, "src/data.txt", "超长输出样例\n" * 30000)
+    result = tools._git_diff(root, path="src/data.txt")
+    assert "超长输出样例" in result and "Git 输出已截断" in result
+    assert len(result.encode("utf-8")) <= 16 * 1024
+
+
+@pytest.mark.parametrize("alias_kind", ["symlink", "junction"])
+def test_git_and_outline_reject_workspace_links(tmp_path, alias_kind):
+    from pi_runtime import workspace_root
+
+    real = tmp_path / "real"
+    _fixture_file(real, "entry.py", "def sample(): pass\n")
+    link = tmp_path / "link"
+    if alias_kind == "junction":
+        if os.name != "nt":
+            pytest.skip("Windows Junction")
+        import _winapi
+
+        _winapi.CreateJunction(str(real), str(link))
+    else:
+        try:
+            link.symlink_to(real, target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlinks unavailable")
+    try:
+        assert workspace_root(str(link)) is None
+        with pytest.raises((OSError, ValueError)):
+            tools._git_status(link)
+        with pytest.raises((OSError, ValueError)):
+            tools._git_diff(tmp_path, path="link/entry.py")
+        with pytest.raises((OSError, ValueError)):
+            tools._outline(tmp_path, path="link/entry.py")
+    finally:
+        if alias_kind == "junction":
+            link.rmdir()
+        else:
+            link.unlink()
+
+
+def test_outline_python_keeps_signatures_and_exact_definition_ranges(tmp_path):
+    path = _fixture_file(
+        tmp_path,
+        "src/example.py",
+        "@setup\n"
+        "async def fetch(url: str, /, *, retries=3) -> str:\n"
+        "    return url\n"
+        "\n"
+        "class Widget(Base):\n"
+        "    @staticmethod\n"
+        "    def name(value: int) -> str:\n"
+        "        return str(value)\n",
+    )
+    assert tools._outline(
+        tmp_path, path=path.relative_to(tmp_path).as_posix()
+    ).splitlines() == [
+        "1-3: async def fetch(url: str, /, *, retries = …) -> str",
+        "5-8: class Widget(Base)",
+        "6-8: Widget.def name(value: int) -> str",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "expected"),
+    [
+        (
+            "view.ts",
+            "export interface Item {\n  run?(name: string): void;\n}\nexport const ready = true;\n",
+            [
+                "1-3: export interface Item",
+                "2-2: Item.run?(name: string): void;",
+                "4-4: export const ready = true;",
+            ],
+        ),
+        (
+            "routes.js",
+            "/* class Ignored {} */\nexport function setup() {\n  const label = 'not a struct }';\n}\nexport { setup as prepare };\n",
+            ["2-4: export function setup()", "5-5: export { setup as prepare }"],
+        ),
+        (
+            "Entry.java",
+            "public class Entry {\n  public int size() {\n    return 1;\n  }\n}\n",
+            ["1-5: public class Entry", "2-4: Entry.public int size()"],
+        ),
+    ],
+)
+def test_outline_brace_language_signatures_and_line_ranges(
+    tmp_path, name, content, expected
+):
+    _fixture_file(tmp_path, name, content)
+    assert tools._outline(tmp_path, path=name).splitlines() == expected
+
+
+def test_outline_respects_text_and_protected_file_boundaries(tmp_path):
+    _fixture_file(tmp_path, "huge.py", "#" * (tools.MAX_TEXT_BYTES + 1))
+    _fixture_file(tmp_path, "fake.ts", "\0pretend")
+    _fixture_file(tmp_path, ".env.fixture.py", "def suppressed(): pass\n")
+    for name, error in (
+        ("huge.py", "256 KiB"),
+        ("fake.ts", "二进制"),
+        (".env.fixture.py", "保护"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            tools._outline(tmp_path, path=name)

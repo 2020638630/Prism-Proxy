@@ -18,6 +18,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 import agent_tools
 from agent_sessions import estimate_context_tokens
+from local_paths import pin_directory
 import pi_edits
 import pi_recycle
 
@@ -186,11 +187,9 @@ def workspace_root(selection: str | None = None) -> Path | None:
     if not candidate.is_absolute() or value.startswith(("\\\\", "//")):
         return None
     try:
-        root = candidate.resolve(strict=True)
-        return (
-            root if root.is_dir() and not str(root).startswith(("\\\\", "//")) else None
-        )
-    except OSError:
+        with pin_directory(candidate):
+            return candidate
+    except (OSError, ValueError):
         return None
 
 

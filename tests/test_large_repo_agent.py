@@ -1,6 +1,8 @@
 """Offline coverage for large-workspace exploration and turn budgets."""
 
 from copy import deepcopy
+
+import agent_tools
 from uuid import uuid4
 
 import anyio
@@ -225,3 +227,15 @@ def test_step_limit_configuration(monkeypatch, raw, expected):
     else:
         monkeypatch.setenv("AGENT_MAX_STEPS", raw)
     assert runtime._parse_int_env("AGENT_MAX_STEPS", 30, 5, 60) == expected
+
+
+def test_outline_stays_bounded_in_large_source_files(tmp_path):
+    path = tmp_path / "generated.py"
+    path.write_text(
+        "\n".join(f"def symbol_{index}(): pass" for index in range(3000)),
+        encoding="utf-8",
+    )
+    result = agent_tools._outline(tmp_path, path=path.name)
+    assert result.startswith("1-1: def symbol_0()")
+    assert "大纲已截断" in result
+    assert len(result.encode("utf-8")) <= 16 * 1024

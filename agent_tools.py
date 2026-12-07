@@ -1,7 +1,10 @@
 """Bounded tools for the local Agent workspace."""
 
+import ast
 import base64
+from bisect import bisect_left, bisect_right
 import codecs
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from itertools import islice
@@ -14,10 +17,13 @@ import shutil
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory, TemporaryFile
+from time import monotonic
 
 import anyio
 
 from local_paths import is_plain_directory, is_plain_file, pin_directory
+from sanitizer import Sanitizer
 
 MAX_TEXT_BYTES = 256 * 1024
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
@@ -702,6 +708,647 @@ def _read_lines(root, file_path, offset=1, limit=200):
     )
 
 
+_GIT_OUTPUT_LIMIT = 16 * 1024
+_GIT_PATH_LIMIT = 64 * 1024
+_GIT_METADATA_LIMIT = 8 * 1024 * 1024
+_GIT_FILE_LIMIT = 4 * 1024 * 1024
+_GIT_SNAPSHOT_LIMIT = 16 * 1024 * 1024
+_GIT_TRUNCATED = "\n[Git 输出已截断，请缩小路径或提交数量。]"
+_GIT_SENSITIVE = (
+    ".env*",
+    ".git",
+    ".ssh",
+    ".pi-edit-*",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_dsa*",
+    "application_default_credentials.json",
+    "*service-account*.json",
+    "*-sa.json",
+    *(f"*{suffix}" for suffix in sorted(_PRIVATE_SUFFIXES)),
+)
+_GIT_EXCLUDES = (
+    *(
+        f":(top,exclude,icase,glob)**/{pattern}{suffix}"
+        for pattern in _GIT_SENSITIVE
+        for suffix in ("", "/**")
+    ),
+    ":(top,exclude,icase,glob)**/data/agent_sessions/**",
+    ":(top,exclude,icase,glob)**/data/agent_sessions",
+)
+_GIT_SECRET_START = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+
+
+def _public_git_path(parts):
+    lower = tuple(part.casefold() for part in parts)
+    return not any(
+        _private(part) or any(fnmatchcase(part, pattern) for pattern in _GIT_SENSITIVE)
+        for part in lower
+    ) and not any(
+        lower[index : index + 2] == ("data", "agent_sessions")
+        for index in range(len(lower))
+    )
+
+
+def _pinned_parent(directory, parts, stack, *, missing=False):
+    parent = directory
+    for part in parts:
+        try:
+            parent = stack.enter_context(parent.child(part))
+        except FileNotFoundError:
+            if missing:
+                return None
+            raise
+    return parent
+
+
+def _checked_git_path(workspace, value):
+    parts = _parts(value)
+    if parts and parts[0].startswith("-"):
+        raise ValueError("Git 路径不能以选项前缀开头。")
+    if not _public_git_path(parts):
+        raise ValueError("此路径受工作区保护。")
+    resolve_path(
+        workspace.path, value, directory=not parts, allow_missing=True, write=True
+    )
+    if parts:
+        with ExitStack() as stack:
+            parent = _pinned_parent(workspace, parts[:-1], stack, missing=True)
+            if parent is not None:
+                try:
+                    info = parent.stat(parts[-1])
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not (is_plain_file(info) or is_plain_directory(info)):
+                        raise ValueError("Git 路径必须是原始文件或目录。")
+    return parts
+
+
+def _git_bytes(directory, name, limit):
+    try:
+        return _read_bytes(directory.path / name, limit, directory=directory)
+    except FileNotFoundError:
+        return None
+
+
+def _git_object_store(objects, stack, deadline):
+    # Git should only see the repository's own objects, never alternate stores.
+    count = 0
+    with objects.scandir() as entries:
+        for entry in entries:
+            name = entry.name
+            if name not in ("info", "pack") and not re.fullmatch(r"[a-f0-9]{2}", name):
+                continue
+            directory = stack.enter_context(objects.child(name))
+            with directory.scandir() as contents:
+                for item in contents:
+                    count += 1
+                    if count % 256 == 0 and monotonic() >= deadline:
+                        raise ValueError("Git 只读操作已超时（10 秒）。")
+                    if count > 250_000:
+                        raise ValueError("Git 对象目录过大，请先整理仓库对象。")
+                    if item.name in (
+                        "alternates",
+                        "http-alternates",
+                    ) or not is_plain_file(item.stat(follow_symlinks=False)):
+                        raise ValueError("Git 对象目录包含链接或外部对象存储。")
+
+
+def _git_copy_refs(metadata, view):
+    head = _git_bytes(metadata, "HEAD", 4096)
+    if head is None:
+        raise ValueError("Git 仓库缺少 HEAD。")
+    (view / "HEAD").write_bytes(head)
+    (view / "refs").mkdir()
+    ref = head
+    for _ in range(5):
+        if re.fullmatch(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})\r?\n?", ref):
+            return
+        match = re.fullmatch(rb"ref: (refs/[^\r\n]+)\r?\n?", ref)
+        if not match:
+            raise ValueError("Git 引用格式不受支持。")
+        parts = _parts(match[1].decode("utf-8"))
+        with ExitStack() as stack:
+            parent = _pinned_parent(metadata, parts[:-1], stack, missing=True)
+            ref = _git_bytes(parent, parts[-1], 4096) if parent else None
+        if ref is None:
+            return  # Packed ref or an unborn branch.
+        target = view.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(ref)
+    raise ValueError("Git 符号引用层级过深。")
+
+
+def _git_copy_metadata(metadata, view):
+    _git_copy_refs(metadata, view)
+    for name, limit in (
+        ("index", 64 * 1024 * 1024),
+        ("packed-refs", _GIT_METADATA_LIMIT),
+        ("shallow", _GIT_METADATA_LIMIT),
+    ):
+        data = _git_bytes(metadata, name, limit)
+        if data is not None:
+            (view / name).write_bytes(data)
+    with ExitStack() as stack:
+        info = _pinned_parent(metadata, ("info",), stack, missing=True)
+        if info is not None:
+            exclude = _git_bytes(info, "exclude", 256 * 1024)
+            if exclude is not None:
+                (view / "info").mkdir()
+                (view / "info" / "exclude").write_bytes(exclude)
+    # Never load the repository config, includes, hooks, filters, or diff drivers.
+    # A few plain conversion flags may affect how Git compares text on this host.
+    original = (_git_bytes(metadata, "config", 256 * 1024) or b"").decode(
+        "utf-8", "replace"
+    )
+    core = re.search(r"(?im)^[ \t]*\[core\][ \t]*\r?\n([^[]*)", original)
+    settings = {"filemode": "false"} if os.name == "nt" else {}
+    if core:
+        for key, value in re.findall(
+            r"(?im)^[ \t]*(filemode|ignorecase|autocrlf|eol)[ \t]*=[ \t]*(true|false|input|lf|crlf|native)[ \t]*\r?$",
+            core[1],
+        ):
+            settings[key.lower()] = value.lower()
+    sha256_repo = bool(
+        re.search(
+            r"(?im)^[ \t]*\[extensions\][ \t]*\r?\n[^[]*?^[ \t]*objectformat[ \t]*=[ \t]*sha256[ \t]*\r?$",
+            original,
+        )
+    )
+    config = ["[core]", f"repositoryformatversion = {int(sha256_repo)}", "bare = false"]
+    config.extend(f"{key} = {value}" for key, value in settings.items())
+    if sha256_repo:
+        config.extend(("[extensions]", "objectformat = sha256"))
+    (view / "config").write_text("\n".join(config) + "\n", encoding="utf-8")
+
+
+def _git_run(base, args, options, deadline, *, limit=_GIT_PATH_LIMIT):
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError("Git 只读操作已超时（10 秒）。")
+    with TemporaryFile() as output:
+        try:
+            result = subprocess.run(
+                [*base, *args],
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.DEVNULL,
+                timeout=remaining,
+                **options,
+            )
+        except subprocess.TimeoutExpired:
+            raise ValueError("Git 只读操作已超时（10 秒）。") from None
+        output.seek(0)
+        data = output.read(limit + 1)
+    return result.returncode, data[:limit], len(data) > limit
+
+
+def _git_summary(data, truncated):
+    text = data.decode("utf-8", "replace").rstrip()
+    # Avoid revealing an incomplete PEM when the subprocess output was capped.
+    markers = list(_GIT_SECRET_START.finditer(text))
+    if markers:
+        last_marker = markers[-1]
+        if "-----END " not in text[last_marker.end() :]:
+            text = text[: last_marker.start()] + "[私钥已过滤]"
+    scrubbed = Sanitizer(pii=False, restore=False).scrub(text) or ""
+    encoded = scrubbed.encode("utf-8")
+    if truncated or len(encoded) > _GIT_OUTPUT_LIMIT:
+        available = _GIT_OUTPUT_LIMIT - len(_GIT_TRUNCATED.encode("utf-8"))
+        return encoded[:available].decode("utf-8", "ignore").rstrip() + _GIT_TRUNCATED
+    return scrubbed
+
+
+def _git_paths(data, truncated):
+    entries = data.split(b"\0")
+    if truncated or entries[-1] == b"":
+        entries.pop()
+    for raw in entries:
+        try:
+            yield raw.decode("utf-8")
+        except UnicodeDecodeError:
+            continue
+
+
+def _git_preview_file(workspace, parts, snapshot, limit):
+    # Copy only verified regular files. Git's patch pass never reads the live
+    # project file by a path that may have changed after checking it.
+    with ExitStack() as stack:
+        parent = _pinned_parent(workspace, parts[:-1], stack, missing=True)
+        if parent is None:
+            return 0
+        data = _git_bytes(parent, parts[-1], limit)
+        if data is None:
+            return 0
+        mode = parent.stat(parts[-1]).st_mode
+        target = snapshot.joinpath(*parts)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(mode & 0o777)
+        return len(data)
+
+
+def _git_diff_output(workspace, base, options, staged, pathspec, scratch, deadline):
+    flags = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=all",
+        "--no-color",
+        "--no-relative",
+    ]
+    if staged:
+        flags.append("--cached")
+    status, raw, truncated = _git_run(
+        base, [*flags, "--name-only", "-z", "--", *pathspec], options, deadline
+    )
+    if status:
+        return status, "", False
+    selected = []
+    budget = 12_000
+    snapshot_left = _GIT_SNAPSHOT_LIMIT
+    snapshot = scratch / "worktree"
+    snapshot.mkdir()
+    skipped_size = False
+    for name in _git_paths(raw, truncated):
+        try:
+            parts = _checked_git_path(workspace, name)
+            if not parts:
+                continue
+            selector = ":(top,literal)" + "/".join(parts)
+            if len(selector) + 3 > budget or len(selected) >= 80:
+                truncated = True
+                break
+            if not staged:
+                snapshot_left -= _git_preview_file(
+                    workspace, parts, snapshot, min(snapshot_left, _GIT_FILE_LIMIT)
+                )
+            selected.append(selector)
+            budget -= len(selector) + 3
+        except (OSError, ValueError, RuntimeError):
+            skipped_size = True
+    if not selected:
+        return 0, "没有可显示的改动。", truncated or skipped_size
+    if not staged:
+        base = [*base, f"--work-tree={snapshot}"]
+    status, raw, clipped = _git_run(
+        base, [*flags, "--patch", "--", *selected], options, deadline
+    )
+    return status, _git_summary(raw, truncated or clipped or skipped_size), False
+
+
+def _git_operation(root, operation, *, path=None, staged=False, limit=10):
+    root = Path(root).absolute()
+    deadline = monotonic() + 10
+    with pin_directory(root) as workspace, ExitStack() as stack:
+        selected = _checked_git_path(workspace, path) if path is not None else ()
+        try:
+            metadata = stack.enter_context(workspace.child(".git"))
+        except FileNotFoundError:
+            return "当前工作区根目录不是 Git 仓库。"
+        except (OSError, ValueError) as error:
+            raise ValueError("仅支持工作区内的普通 Git 元数据目录。") from error
+        if _git_bytes(metadata, "commondir", 4096) is not None:
+            raise ValueError("暂不支持共享元数据的 Git 工作区。")
+        objects = stack.enter_context(metadata.child("objects"))
+        _git_object_store(objects, stack, deadline)
+        exe = _version_executable("git --version", root)
+        if exe.suffix.lower() != ".exe" and os.name == "nt":
+            raise ValueError("找不到可信的 Git 可执行文件。")
+        scratch = Path(stack.enter_context(TemporaryDirectory(prefix="prism-git-")))
+        view = scratch / "git"
+        view.mkdir()
+        _git_copy_metadata(metadata, view)
+        cwd, cwd_fds = workspace.process_directory()
+        object_dir, object_fds = objects.process_directory()
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.upper()
+            in {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "TMPDIR"}
+        }
+        env.update(
+            GIT_CONFIG_NOSYSTEM="1",
+            GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_OPTIONAL_LOCKS="0",
+            GIT_TERMINAL_PROMPT="0",
+            GIT_ATTR_NOSYSTEM="1",
+            GIT_NO_LAZY_FETCH="1",
+            GIT_OBJECT_DIRECTORY=object_dir,
+            LC_ALL="C",
+        )
+        options = {
+            "cwd": cwd,
+            "env": env,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        if cwd_fds or object_fds:
+            options["pass_fds"] = (*cwd_fds, *object_fds)
+        base = [
+            str(exe),
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"core.attributesFile={os.devnull}",
+            "--no-pager",
+            "--no-replace-objects",
+            f"--git-dir={view}",
+            "--work-tree=.",
+        ]
+        pathspec = [
+            *((":(top,literal)" + "/".join(selected),) if selected else ()),
+            *_GIT_EXCLUDES,
+        ]
+        if operation == "diff":
+            status, value, truncated = _git_diff_output(
+                workspace, base, options, staged, pathspec, scratch, deadline
+            )
+            if status:
+                raise ValueError("无法读取 Git 差异。")
+            return value + (_GIT_TRUNCATED if truncated else "")
+        if operation == "status":
+            status, data, truncated = _git_run(
+                base,
+                [
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--untracked-files=all",
+                    "--ignore-submodules=all",
+                    "--no-renames",
+                    "--",
+                    *pathspec,
+                ],
+                options,
+                deadline,
+            )
+            if status:
+                raise ValueError("无法读取 Git 工作区状态。")
+            entries = []
+            for entry in _git_paths(data, truncated):
+                if len(entry) < 4 or entry[2] != " ":
+                    continue
+                try:
+                    _checked_git_path(workspace, entry[3:])
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                entries.append(entry)
+            return (
+                _git_summary("\n".join(entries).encode("utf-8"), truncated)
+                or "工作区没有可见改动。"
+            )
+        status, data, truncated = _git_run(
+            base,
+            [
+                "log",
+                f"-{limit}",
+                "--no-color",
+                "--no-notes",
+                "--format=%h %cs %s",
+                "--",
+                *pathspec,
+            ],
+            options,
+            deadline,
+        )
+        if status:
+            return "当前分支没有可读取的提交记录。"
+        return _git_summary(data, truncated) or "没有匹配的提交记录。"
+
+
+def _git_status(root):
+    return _git_operation(root, "status")
+
+
+def _git_diff(root, *, staged=False, path=None):
+    if type(staged) is not bool:
+        raise ValueError("staged 须为布尔值。")
+    return _git_operation(root, "diff", staged=staged, path=path)
+
+
+def _git_log(root, *, limit=10, path=None):
+    if type(limit) is not int or not 1 <= limit <= 30:
+        raise ValueError("limit 须为 1 至 30 的整数。")
+    return _git_operation(root, "log", limit=limit, path=path)
+
+
+_OUTLINE_TYPES = {
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".java",
+}
+_CODE_WORD = r"[$A-Za-z_][$\w]*"
+_CODE_MODIFIERS = r"(?:(?:export|default|declare|abstract|public|protected|private|final|static|sealed|non-sealed|async|readonly|override|native|synchronized)[ \t]+)*"
+_CODE_DECLARATION = re.compile(
+    r"(?m)^[ \t]*(?P<mods>" + _CODE_MODIFIERS + r")"
+    r"(?:\b(?P<kind>class|interface|record|enum|namespace|type|function|const|let|var)"
+    r"[ \t]+\*?[ \t]*(?P<name>" + _CODE_WORD + r")"
+    r"|\b(?P<export>export[ \t]*(?:\{|[*]))"
+    r"|\b(?P<anonymous>function|class)[ \t]*(?:\(|\{))"
+)
+_CODE_METHOD = re.compile(
+    r"(?m)(?:^|(?<=[;{}]))[ \t]*(?:@[ \t]*"
+    + _CODE_WORD
+    + r"[ \t]+)*"
+    + _CODE_MODIFIERS
+    + r"(?:(?:get|set)[ \t]+)?"
+    + r"(?:(?:<[^{}\r\n;]{1,80}>[ \t]+)?"
+    r"[\w$][\w$.\[\]<>?, \t]{0,140}[ \t]+)?"
+    r"(?P<name>[#$A-Za-z_][$\w]*)\??[ \t]*(?:<[^{}\r\n;]{1,80}>)?[ \t]*\("
+)
+_CODE_NON_SOURCE = re.compile(
+    r"""//[^\r\n]*|/\*.*?(?:\*/|\Z)|\"\"\".*?(?:\"\"\"|\Z)|"""
+    r"""'(?:\\.|[^'\\\r\n])*'|"(?:\\.|[^"\\\r\n])*"|\x60(?:\\.|[^\x60\\])*\x60""",
+    re.S,
+)
+_CODE_MARKS = re.compile(r"[(){}\[\];\n]")
+
+
+def _outline_python(text):
+    def annotation(node):
+        return ": " + ast.unparse(node) if node is not None else ""
+
+    def parameter(arg, prefix="", default=None):
+        return (
+            prefix + arg.arg + annotation(arg.annotation) + (" = …" if default else "")
+        )
+
+    def signature(node):
+        args = node.args
+        positional = args.posonlyargs + args.args
+        first_default = len(positional) - len(args.defaults)
+        params = []
+        for index, arg in enumerate(positional):
+            default = (
+                args.defaults[index - first_default] if index >= first_default else None
+            )
+            params.append(parameter(arg, default=default))
+            if index + 1 == len(args.posonlyargs):
+                params.append("/")
+        if args.vararg:
+            params.append(parameter(args.vararg, "*"))
+        elif args.kwonlyargs:
+            params.append("*")
+        params.extend(
+            parameter(arg, default=default)
+            for arg, default in zip(args.kwonlyargs, args.kw_defaults)
+        )
+        if args.kwarg:
+            params.append(parameter(args.kwarg, "**"))
+        result = " -> " + ast.unparse(node.returns) if node.returns is not None else ""
+        start = "async def " if isinstance(node, ast.AsyncFunctionDef) else "def "
+        return start + node.name + "(" + ", ".join(params) + ")" + result
+
+    def entry(node, label):
+        start = min([node.lineno, *(item.lineno for item in node.decorator_list)])
+        return start, node.end_lineno, label
+
+    try:
+        parsed = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        raise ValueError("Python 源码无法解析。") from None
+    definitions = (ast.FunctionDef, ast.AsyncFunctionDef)
+    for node in parsed.body:
+        if isinstance(node, ast.ClassDef):
+            bases = ", ".join(ast.unparse(base) for base in node.bases)
+            yield entry(node, "class " + node.name + (f"({bases})" if bases else ""))
+            for child in node.body:
+                if isinstance(child, definitions):
+                    yield entry(child, node.name + "." + signature(child))
+        elif isinstance(node, definitions):
+            yield entry(node, signature(node))
+
+
+def _outline_braced(text, *, java=False):
+    # Mask literals and comments while retaining source offsets and line breaks.
+    code = _CODE_NON_SOURCE.sub(lambda match: re.sub(r"[^\r\n]", " ", match[0]), text)
+    lines = [0, *(match.end() for match in re.finditer("\n", code))]
+    brace_offsets, depths, stack = [], [], []
+    pairs = {}
+    depth = 0
+    opening = {"{": "}", "(": ")", "[": "]"}
+    for mark in re.finditer(r"[{}()[\]]", code):
+        char = mark[0]
+        offset = mark.start()
+        if char in opening:
+            stack.append((char, offset))
+        elif stack and opening[stack[-1][0]] == char:
+            _, start = stack.pop()
+            pairs[start] = offset + 1
+        if char in "{}":
+            depth = depth + 1 if char == "{" else max(0, depth - 1)
+            brace_offsets.append(offset)
+            depths.append(depth)
+
+    def level(offset):
+        idx = bisect_left(brace_offsets, offset)
+        return depths[idx - 1] if idx else 0
+
+    def bounds(start, stop, kind):
+        cursor = start
+        while mark := _CODE_MARKS.search(code, cursor, stop):
+            pos = mark.start()
+            char = mark[0]
+            cursor = pos + 1
+            if char in "([" and pos in pairs:
+                cursor = pairs[pos]
+            elif char == "{" and pos in pairs:
+                end = pairs[pos]
+                # TypeScript can put an object return type before a real body.
+                if kind in ("function", "method") and re.match(
+                    r"\s*\{", code[end : min(stop, end + 256)]
+                ):
+                    cursor = end
+                    continue
+                return end, pos
+            elif char == ";":
+                return pos + 1, None
+            elif char == "\n" and kind in ("const", "let", "var", "type", "export"):
+                previous = code[max(start, pos - 256) : pos].rstrip()
+                if previous and not previous.endswith(("=", "=>", "|", "&", ",")):
+                    return pos, None
+        line_end = code.find("\n", start, stop)
+        return stop if line_end == -1 else line_end, None
+
+    def item(start, end, label):
+        return (
+            bisect_right(lines, start),
+            bisect_right(lines, max(start, end - 1)),
+            label,
+        )
+
+    for match in _CODE_DECLARATION.finditer(code):
+        start = match.start() + len(match[0]) - len(match[0].lstrip())
+        if level(start):
+            continue
+        kind = match["kind"] or match["anonymous"] or "export"
+        name = match["name"] or ("{…}" if match["export"] else "(default)")
+        if java and kind not in ("class", "interface", "record", "enum"):
+            continue
+        cursor = (
+            match.end() - 1 if match["export"] or match["anonymous"] else match.end()
+        )
+        end, body = bounds(cursor, len(code), kind)
+        header_end = body if body is not None and kind != "export" else end
+        head = " ".join(code[start : min(start + 600, header_end)].split())
+        yield item(start, end, head or f"{kind} {name}")
+        if body is None or kind not in ("class", "interface", "record", "enum"):
+            continue
+        for member in _CODE_METHOD.finditer(code, body + 1, end - 1):
+            if level(member.start()) != 1:
+                continue
+            member_end, member_body = bounds(member.end() - 1, end - 1, "method")
+            label_end = min(
+                member.start() + 600,
+                member_body if member_body is not None else member_end,
+            )
+            label = " ".join(code[member.start() : label_end].split())
+            yield item(member.start(), member_end, name + "." + label)
+
+
+def _outline(root, *, path):
+    with pin_directory(Path(root).absolute()) as workspace, ExitStack() as stack:
+        parts = _parts(path)
+        target = resolve_path(workspace.path, path, write=True)
+        check_text_extension(target)
+        suffix = target.suffix.casefold()
+        if suffix not in _OUTLINE_TYPES and suffix not in (".py", ".pyi"):
+            raise ValueError(
+                "仅支持 Python、TypeScript、JavaScript 和 Java 源码的大纲。"
+            )
+        parent = _pinned_parent(workspace, parts[:-1], stack)
+        text = decode_text(_read_bytes(target, MAX_TEXT_BYTES, directory=parent))
+    symbols = (
+        _outline_python(text)
+        if suffix in (".py", ".pyi")
+        else _outline_braced(text, java=suffix == ".java")
+    )
+    scrubber = Sanitizer(pii=False, restore=False)
+
+    def lines():
+        for start, end, signature in symbols:
+            yield f"{start}-{end}: {scrubber.scrub(signature[:500])}"
+
+    try:
+        return (
+            _bounded_lines(
+                lines(), 160, 16 * 1024, "[大纲已截断，请按行读取所需定义。]"
+            )
+            or "未找到可识别的顶层符号。"
+        )
+    except RecursionError:
+        raise ValueError("源码符号嵌套过深，请使用 read 定位。") from None
+
+
 async def execute_read_tool(root, name, args):
     reads = {
         "tree": _tree,
@@ -709,6 +1356,10 @@ async def execute_read_tool(root, name, args):
         "grep": _grep,
         "read": _read_lines,
         "read_image": read_image,
+        "git_status": _git_status,
+        "git_diff": _git_diff,
+        "git_log": _git_log,
+        "outline": _outline,
     }
     if name not in reads:
         raise ValueError("未知的工作区读取工具。")
@@ -777,6 +1428,30 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
             "Read a UTF-8 workspace file. Offset and limit refer to line numbers.",
             {**file_arg, "offset": positive, "limit": {**positive, "maximum": 400}},
             ["file_path"],
+        ),
+        schema(
+            "git_status",
+            "Inspect read-only Git status in the workspace repository root.",
+            {},
+            [],
+        ),
+        schema(
+            "git_diff",
+            "Inspect unstaged changes or use staged=true for the staged diff. Optionally scope to a workspace-relative path.",
+            {"staged": {"type": "boolean"}, "path": path},
+            [],
+        ),
+        schema(
+            "git_log",
+            "Read recent commits from the current branch. Optionally scope to a workspace-relative path.",
+            {"limit": {**positive, "maximum": 30}, "path": path},
+            [],
+        ),
+        schema(
+            "outline",
+            "Locate top-level symbols and methods in Python, TypeScript, JavaScript or Java. Use the returned line ranges with read.",
+            {"path": path},
+            ["path"],
         ),
     ]
     if image_capable:
