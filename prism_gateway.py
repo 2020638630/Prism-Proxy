@@ -32,7 +32,6 @@ import uuid
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
@@ -70,12 +69,20 @@ from proxy_access import (
     validate_bind,
 )
 from provider_control import (
+    MAX_FALLBACK_SWITCHES,
     ColabRuntime,
     ProviderStateError,
     ProviderSwitches,
     StudioShareRuntime,
+    UpstreamStreamError,
+    configured_backup_key_count,
+    chat_attempts,
     colab_health,
     configured_script,
+    fallback_models,
+    fallback_reason,
+    is_vertex_provider as _vertex_provider,
+    upstream_status,
 )
 from sanitizer import Sanitizer, StreamRestorer
 from session_admission import SessionCapacityExceeded, resolve_session
@@ -88,6 +95,7 @@ from tool_recovery import (
     parse_advice_request,
 )
 from usage import BudgetExceeded, Usage, model_price_settings
+from usage_stats import FallbackLedger
 from usage_observation import (
     RequestObservation,
     StreamToolCounter,
@@ -1213,18 +1221,6 @@ def _extra_vertex_models() -> set[str]:
     }
 
 
-def _vertex_provider(name: str, config: dict) -> bool:
-    if name == "vertex-maas":
-        return True
-    try:
-        host = urlsplit(config.get("base_url") or "").hostname or ""
-    except ValueError:
-        return False
-    return host == "aiplatform.googleapis.com" or host.endswith(
-        "-aiplatform.googleapis.com"
-    )
-
-
 def _vertex_provider_disabled(name: str, config: dict) -> bool:
     return not _flag("VERTEX_ENABLED", False) and _vertex_provider(name, config)
 
@@ -1753,24 +1749,76 @@ def _upstream_msg(exc: Exception, model: str) -> str:
 # --------------------------------------------------------------------------
 # 通用 OpenAI 兼容通道
 # --------------------------------------------------------------------------
-def _compat_err(exc: Exception, provider: str, cfg: Dict[str, Any]) -> str:
-    base = cfg.get("base_url") or ""
-    text = "%s(%s): %s" % (provider, base, exc)
-    s = str(exc)
-    if isinstance(exc, httpx.ConnectError):
-        text += (
-            " | 提示：连不上 %s —— 本地服务（如 Ollama）是否启动？base_url 是否正确？"
-            % base
+def _compat_err(exc: Exception) -> str:
+    # Upstream error bodies and transport exception strings may echo a key.
+    status = upstream_status(exc)
+    hint = {
+        401: "，请检查上游 API Key",
+        403: "，请检查上游 API Key 和模型访问权限",
+        404: "，请检查模型 ID 和通道地址",
+        429: "，上游限流或余额不足",
+    }.get(status, "")
+    if type(status) is int and 400 <= status <= 599:
+        return f"兼容通道返回 HTTP {status}{hint}。"
+    if isinstance(exc, httpx.TimeoutException):
+        return "等待兼容通道响应超时。"
+    if isinstance(exc, httpx.NetworkError):
+        return "连不上兼容通道，请检查服务是否已启动及上游网络。"
+    return "兼容通道未能完成请求。"
+
+
+def _compat_chunk(chunk):
+    if not isinstance(chunk, dict) or "error" not in chunk:
+        return chunk
+    error = chunk["error"]
+    status = None
+    if isinstance(error, dict):
+        for name in ("status", "status_code", "code"):
+            value = error.get(name)
+            if (
+                isinstance(value, str)
+                and len(value) == 3
+                and value.isascii()
+                and value.isdigit()
+            ):
+                value = int(value)
+            if type(value) is int and 400 <= value <= 599:
+                status = value
+                break
+    raise UpstreamStreamError(status)
+
+
+def _open_compat(cfg, payload):
+    source = iter(compat.iter_chunks(cfg, payload))
+    try:
+        first = next(
+            (_compat_chunk(chunk) for chunk in source if isinstance(chunk, dict)), None
         )
-    elif "401" in s or "403" in s:
-        text += " | 提示：API Key 缺失或无效（环境变量 %s）" % (
-            cfg.get("api_key_env") or "-"
-        )
-    elif "404" in s:
-        text += " | 提示：模型不存在，或 base_url 少了 /v1；可用模型见 providers.json"
-    elif "429" in s:
-        text += " | 提示：上游限流或余额不足"
-    return text
+        return source, first
+    except BaseException:
+        close = getattr(source, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                pass
+        raise
+
+
+def _fallback_route(model, providers):
+    if model.split("/", 1)[0] == "aistudio":
+        return None
+    routed = compat.resolve(model, providers)
+    if routed is None:
+        return None
+    provider, upstream, cfg = routed
+    if (
+        provider == "aistudio"
+        or upstream not in (cfg.get("models") or ())
+        or cfg.get("image_generation") is True
+    ):
+        return None
+    return routed
 
 
 class _ObservedStreamingResponse(StreamingResponse):
@@ -1810,26 +1858,99 @@ async def _compat_completions(
     *,
     trace_pi_writes: bool = False,
 ):
-    provider, upstream_model, cfg = routed
-    observation.provider = provider
-    observation.model = f"{provider}/{upstream_model}"
-    observation.snapshot = UsageSnapshot("compat")
-    payload = compat.build_payload(body, upstream_model, provider=provider)
-    if payload.get("max_tokens") is not None:
-        payload["max_tokens"] = clamp_output_tokens(payload["max_tokens"], model)
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
+    has_images = any(
+        isinstance(part, dict)
+        and part.get("type") in {"image_url", "input_image", "image"}
+        for message in body.get("messages") or []
+        for part in (
+            message.get("content") if isinstance(message.get("content"), list) else ()
+        )
+    )
+    providers = None
 
-    # ---------------- 非流式 ----------------
-    if not stream:
+    def resolve_backup(candidate):
+        nonlocal providers
+        if providers is None:
+            providers = compat.load_providers()
+        target = _fallback_route(candidate, providers)
+        if (
+            target
+            and has_images
+            and target[1] not in (target[2].get("image_input_models") or ())
+        ):
+            return None
+        return target
+
+    def observed_model(attempt):
+        name, upstream, config = attempt
+        return (
+            f"{name}/{upstream}"
+            if upstream in (config.get("models") or ())
+            else "unlisted_model"
+        )
+
+    def allowed(attempt):
+        name, _, config = attempt
+        return (
+            name not in PROVIDER_SWITCHES.disabled()
+            and not _vertex_provider_disabled(name, config)
+        )
+
+    attempts = chat_attempts(routed, resolve_backup, compat._api_key, compat._env_value)
+    attempt = next(attempts)
+    trace = None
+    switches = 0
+    while True:
+        provider, upstream_model, cfg = attempt
+        observation.provider = provider
+        observation.model = f"{provider}/{upstream_model}"
+        observation.snapshot = UsageSnapshot("compat")
+        payload = compat.build_payload(body, upstream_model, provider=provider)
+        if payload.get("max_tokens") is not None:
+            payload["max_tokens"] = clamp_output_tokens(
+                payload["max_tokens"], model if switches == 0 else observation.model
+            )
         try:
-            data = await run_in_threadpool(compat.post_json, cfg, payload)
-            observation.snapshot.merge(data.get("usage"))
+            if stream:
+                gen, first = await run_in_threadpool(_open_compat, cfg, payload)
+            else:
+                data = _compat_chunk(
+                    await run_in_threadpool(compat.post_json, cfg, payload)
+                )
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid upstream response")
+            break
         except Exception as exc:
-            log.exception("compat 非流式失败")
-            observation.finish(False, "upstream_error:" + type(exc).__name__)
-            return _err(_compat_err(exc, provider, cfg), 502, "upstream_error")
+            reason = fallback_reason(exc)
+            backup = (
+                next((candidate for candidate in attempts if allowed(candidate)), None)
+                if reason and switches < MAX_FALLBACK_SWITCHES
+                else None
+            )
+            if backup is None:
+                status = upstream_status(exc)
+                log.warning("兼容通道请求失败 status=%s", status or "transport")
+                observation.finish(
+                    False, "upstream_error:" + type(exc).__name__, status_code=502
+                )
+                return _err(_compat_err(exc), 502, "upstream_error")
+            try:
+                USAGE.check_fallback()
+            except BudgetExceeded as denied:
+                observation.finish(False, "fallback_budget_blocked", status_code=429)
+                return _budget_response(denied)
+            if trace is None:
+                trace = FallbackLedger(observation.ledger, observed_model(routed))
+                observation.ledger = trace
+            trace.reasons.append(reason)
+            trace.effective_model = observed_model(backup)
+            observation.note_retry()
+            switches += 1
+            attempt = backup
 
+    if not stream:
         tools = 0
         for ch in data.get("choices") or []:
             msg = ch.get("message") or {}
@@ -1860,13 +1981,6 @@ async def _compat_completions(
 
     # ---------------- 流式 ----------------
     tool_counter = StreamToolCounter()
-    try:
-        gen = compat.iter_chunks(cfg, payload)
-        first = await run_in_threadpool(next, gen, None)
-    except Exception as exc:
-        log.exception("compat 建流失败")
-        observation.finish(False, "upstream_error:" + type(exc).__name__)
-        return _err(_compat_err(exc, provider, cfg), 502, "upstream_error")
 
     if isinstance(first, dict):
         observation.snapshot.merge(first.get("usage"))
@@ -1880,6 +1994,7 @@ async def _compat_completions(
             for chunk in chunks:
                 if not isinstance(chunk, dict):
                     continue
+                _compat_chunk(chunk)
                 observation.tools = tool_counter.update(chunk.get("choices") or [])
                 if isinstance(chunk.get("usage"), dict):
                     observation.snapshot.merge(chunk["usage"])
@@ -1955,9 +2070,9 @@ async def _compat_completions(
             yield "data: [DONE]\n\n"
             observation.finish(True)
         except Exception as exc:
-            log.exception("compat 流式失败")
+            log.warning("兼容通道流中断 status=%s", upstream_status(exc) or "transport")
             observation.finish(False, "upstream_error:" + type(exc).__name__)
-            yield _sse({"error": {"message": _compat_err(exc, provider, cfg)}})
+            yield _sse({"error": {"message": _compat_err(exc)}})
             yield "data: [DONE]\n\n"
         finally:
             observation.finish(False, "cancelled_or_disconnected")
@@ -2888,6 +3003,19 @@ def provider_settings(request: Request):
                     "configured": bool((cfg.get("base_url") or "").strip()),
                     "enabled": name not in disabled,
                     "kind": "image" if cfg.get("image_generation") is True else "chat",
+                    **(
+                        {
+                            "backup_key_count": configured_backup_key_count(cfg),
+                            "fallback_models": [
+                                model
+                                for model in fallback_models(cfg)
+                                if _fallback_route(model, providers) is not None
+                            ],
+                        }
+                        if name != "aistudio"
+                        and cfg.get("image_generation") is not True
+                        else {}
+                    ),
                 }
                 for name, cfg in providers.items()
             ],

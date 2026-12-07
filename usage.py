@@ -481,12 +481,19 @@ class Usage:
             self._ensure_day()
             return self._check_locked(new_session)
 
-    def _check_locked(self, new_session: bool) -> List[str]:
+    def check_fallback(self) -> None:
+        """Recheck limits before another upstream attempt in an admitted request."""
+        with self._lock:
+            self._ensure_day()
+            self._check_locked(new_session=False, fallback=True)
+
+    def _check_locked(self, new_session: bool, *, fallback: bool = False) -> List[str]:
         """Caller holds the same lock used by record() and admission membership."""
         now = time.time()
         while self.window and now - self.window[0] > 60:
             self.window.popleft()
-        self.window.append(now)
+        if not fallback:
+            self.window.append(now)
 
         problems: List[str] = []
         retry = 0
@@ -546,6 +553,9 @@ class Usage:
                 "[额度熔断] %s（已超 %.0f 倍上限，强制拦截）", text, self.hard_mult
             )
             raise BudgetExceeded(text + "；已超硬阈值，强制拦截", retry or 60)
+
+        if fallback:
+            raise BudgetExceeded(text + "；已停止自动切换", retry or 60)
 
         if new_session:
             log.warning("[额度拦截] %s（新会话开始，拦截）", text)
@@ -707,6 +717,7 @@ class Usage:
             row = {"date": day, "alive": alive, **selected.as_dict()}
             if i == 0:
                 global_today["alive"] = alive
+                global_today["fallback"] = all_records.fallback_summary()
                 out["today"] = {
                     **row,
                     "mode": global_today["mode"],

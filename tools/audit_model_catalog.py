@@ -4,15 +4,18 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, InvalidOperation
 import json
+from math import isfinite
+import os
 from pathlib import Path
 import sys
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 import openai_compat as compat
+from provider_control import ProviderStateError, ProviderSwitches, is_vertex_provider
 
 # Pin credential-bearing destinations, even if providers.json is edited.
 SOURCES = {
@@ -123,10 +126,114 @@ def audit_catalog(provider, cfg):
     return result
 
 
+def _catalog_json(path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object")
+    return data
+
+
+def _valid_price(row):
+    if not isinstance(row, dict):
+        return False
+    try:
+        return all(
+            not isinstance(row[key], bool)
+            and isfinite(float(row[key]))
+            and float(row[key]) >= 0
+            for key in ("in", "out")
+        )
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def check_prices(root):
+    env_file = dotenv_values(root / ".env")
+    vertex = os.getenv("VERTEX_ENABLED", env_file.get("VERTEX_ENABLED") or "")
+    vertex_enabled = vertex.strip().lower() in {"1", "true", "yes", "on"}
+    price_file = Path(
+        os.getenv("PRICES_FILE") or env_file.get("PRICES_FILE") or root / "prices.json"
+    )
+    providers = _catalog_json(root / "providers.json")
+    prices = _catalog_json(price_file)
+    disabled = ProviderSwitches(root / "data" / "provider-switches.json").disabled()
+    active = set()
+    inactive = set()
+    skipped = {}
+    for provider, cfg in providers.items():
+        if provider.startswith("_") or not isinstance(cfg, dict):
+            continue
+        models = cfg.get("native_chat_models") if provider == "aistudio" else None
+        if not isinstance(models, list):
+            models = cfg.get("models") or []
+        for model in models:
+            if not isinstance(model, str) or not model.strip():
+                continue
+            qualified = f"{provider}/{model}"
+            if (
+                not (cfg.get("base_url") or "").strip()
+                or provider in disabled
+                or (is_vertex_provider(provider, cfg) and not vertex_enabled)
+            ):
+                inactive.add(qualified)
+            elif cfg.get("image_generation") is True:
+                skipped[qualified] = "image_generation_not_token_billed"
+            elif model.endswith(":free"):
+                skipped[qualified] = "explicit_free"
+            else:
+                active.add(qualified)
+
+    price_ids = {key for key in prices if not key.startswith("_")}
+    covered = {model for model in active if _valid_price(prices.get(model))}
+    missing = active - covered
+    return {
+        "mode": "offline_prices",
+        "active_billable_models": len(active),
+        "priced_models": len(covered),
+        "coverage_percent": (
+            round(100 * len(covered) / len(active), 2) if active else None
+        ),
+        "missing_prices": sorted(missing),
+        "invalid_active_prices": sorted(missing & price_ids),
+        "orphan_prices": sorted(
+            model
+            for model in price_ids - active - inactive - skipped.keys()
+            if model.partition("/")[0] in providers
+        ),
+        "inactive_provider_prices": sorted(price_ids & inactive),
+        "outside_provider_catalog_prices": sorted(
+            model for model in price_ids if model.partition("/")[0] not in providers
+        ),
+        "skipped_models": dict(sorted(skipped.items())),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("providers", nargs="*", choices=SOURCES, metavar="PROVIDER")
+    parser.add_argument("providers", nargs="*", metavar="PROVIDER")
+    parser.add_argument(
+        "--check-prices", action="store_true", help="offline price coverage audit"
+    )
     args = parser.parse_args()
+    if args.check_prices:
+        if args.providers:
+            parser.error("--check-prices checks all enabled providers")
+        try:
+            result = check_prices(ROOT)
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            ProviderStateError,
+        ) as exc:
+            print(json.dumps({"mode": "offline_prices", "error": type(exc).__name__}))
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return int(bool(result["missing_prices"]))
+    unknown = sorted(set(args.providers) - SOURCES.keys())
+    if unknown:
+        parser.error("unknown provider: " + ", ".join(unknown))
     load_dotenv(ROOT / ".env", override=False)
     providers = compat.load_providers(str(ROOT / "providers.json"))
     selected = args.providers or list(SOURCES)
@@ -138,4 +245,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

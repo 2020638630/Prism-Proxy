@@ -2141,3 +2141,30 @@ html[data-contrast="high"] .md-pre :is(.hljs-comment, .hljs-string) { font-style
   padding-block: 8px;
   overflow-wrap: anywhere;
 }
+
+
+.fallback-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.fallback-summary svg {
+  flex: none;
+}
+
+.fallback-config {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.fallback-config p,
+.fallback-config ol {
+  margin-block: 0;
+}
+
+.fallback-config ol {
+  padding-inline-start: 24px;
+}

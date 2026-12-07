@@ -91,6 +91,21 @@ async function testConsole() {
   const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [{ ...originalTurn, turn_id: turnId, changes: [change] }], estimated_context_tokens: 7 }
   const branch = { ...source, session_id: branchId, title: 'Branch session', turns: [] as (typeof originalTurn)[] }
   let rollbackCalls = 0
+  let fallbackRequests = 0
+  let statsReads = 0
+  const providerFixture = {
+    name: 'fixture', models: ['fixture/text'], upstream_models: ['text'], configured: true, enabled: true, kind: 'chat',
+    backup_key_count: 2, fallback_models: ['fixture/backup-first', 'fixture/backup-second'],
+  }
+  const statsFixture = () => {
+    const today = {
+      date: '2026-01-01', alive: true, requests: 5, cost: 0, tokens_in: 0, tokens_out: 0, tokens_uncached: 0,
+      fail: 0, by_model: {}, mode: 'warn',
+      limits: { rpm: 30, hard_multiplier: 3, daily_cost: 0, daily_uncached: 0, daily_tokens: 0, daily_requests: 0 },
+      fallback: { requests: fallbackRequests, switches: fallbackRequests + Number(fallbackRequests > 0), failed_requests: 0, by_reason: {} },
+    }
+    return { today, total: today, daily: [today], errors: [], sessions: [], unattributed_requests: 0 }
+  }
   const longSessions = [
     { ...source, session_id: '00000000-0000-4000-8000-000000000003', title: 'Regular ' + '超长标题'.repeat(22) },
     { ...source, session_id: '00000000-0000-4000-8000-000000000004', title: 'Project ' + 'LongTitle'.repeat(10), workspace: 'fixture-project' },
@@ -101,7 +116,11 @@ async function testConsole() {
   window.fetch = async (input, init) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : new URL(input.url).pathname
     if (path === '/healthz' || path === '/local/colab-health') return fixtureResponse({ phase: 'idle' })
-    if (path === '/local/provider-settings') return fixtureResponse({ providers: [], native_models: ['mock'] })
+    if (path === '/local/provider-settings') return fixtureResponse({ providers: [providerFixture], native_models: ['mock'] })
+    if (path.startsWith('/stats?')) {
+      statsReads++
+      return fixtureResponse(statsFixture())
+    }
     if (path === '/local/pi-workspace') return fixtureResponse({ name: null, path: null })
     if (path === '/v1/agent/sessions/archived') return fixtureResponse({ sessions: [] })
     if (path === '/v1/agent/sessions') return fixtureResponse({ sessions: [...(branchCount ? [branch, source] : [source]), ...longSessions] })
@@ -211,6 +230,20 @@ async function testConsole() {
     check(branchCount === 2 && source.turns[0].user === 'Fixture prompt', 'Edit and resend modified the source')
     await click(() => button('导出 Markdown'), 'Markdown export action missing')
     await waitFor(() => document.querySelector('[role="dialog"] input[type="checkbox"]'), 'Export options missing')
+    await click(() => document.querySelector('[role="dialog"] [aria-label="关闭"]'), 'Export dialog close missing')
+    await click(() => rootNode.querySelector('a[href="/dashboard"]'), 'Dashboard navigation missing')
+    await waitFor(() => statsReads && rootNode.querySelector('.kpi-grid'), 'Dashboard data did not load')
+    check(!rootNode.querySelector('.fallback-summary'), 'Zero fallbacks created a dashboard notice')
+    fallbackRequests = 1
+    await click(() => rootNode.querySelector('button[title="刷新当前统计"]'), 'Statistics refresh missing')
+    await waitFor(() => rootNode.querySelector('.fallback-summary')?.textContent?.includes('今日自动切换 2 次'), 'Fallback notice missing')
+    await click(() => button('模型与服务'), 'Settings navigation missing')
+    await click(() => button('管理模型'), 'Provider model management missing')
+    const config = await waitFor(() => document.querySelector('.fallback-config'), 'Read-only fallback settings missing')
+    check(config.textContent?.includes('已配置备用 Key · 2 个'), 'Backup key count missing')
+    check(Array.from(config.querySelectorAll('li'), item => item.textContent).join(',') ===
+      'fixture/backup-first,fixture/backup-second', 'Fallback model order changed')
+    check(!config.querySelector('input,textarea'), 'Fallback settings must be read only')
   } finally {
     root.unmount()
     rootNode.remove()

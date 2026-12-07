@@ -7,6 +7,11 @@ import { googleServices, nativeCatalog, providerLabel, type Inventory, type Prov
 import { ModelConnectionTest } from './model-controls'
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
+interface FailoverProvider extends Provider {
+  backup_key_count?: number
+  fallback_models?: string[]
+}
+
 interface Price { currency: string; input: number; output: number; cached_input: number | null }
 interface Prices { prices: Record<string, Price>; currencies: string[]; used_models: string[] }
 interface Budget { mode: 'warn' | 'block'; rpm: number; daily_req: number; daily_tokens: number; daily_uncached: number; daily_cost: number; hard_mult: number }
@@ -74,12 +79,12 @@ function EndpointStrip() {
 }
 
 function Channels({ providers, nativeModels, setProviders, reload }: {
-  providers: Provider[]; nativeModels: string[];
+  providers: FailoverProvider[]; nativeModels: string[];
   setProviders: (update: (current: Provider[]) => Provider[]) => void; reload: () => Promise<void>
 }) {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
-  const [editor, setEditor] = useState<Provider>()
+  const [editor, setEditor] = useState<FailoverProvider>()
   const [googleOpen, setGoogleOpen] = useState(false)
   const [saving, setSaving] = useState('')
   const [list, setList] = useState('')
@@ -102,7 +107,7 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
     (filter === 'all' && nativeGroups.some(group => matches('Google 谷歌', group.title, group.source, ...group.models)))
   const otherProviders = visible.filter(provider => !googleServices.includes(provider.name))
 
-  function startEditing(provider: Provider) {
+  function startEditing(provider: FailoverProvider) {
     setEditor(provider)
     setList(provider.upstream_models.join('\n'))
     setEditError('')
@@ -187,6 +192,13 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
       onClose={() => { if (!saving) { setEditor(undefined); setGoogleOpen(false) } }}>
       {editor ? <form className="editor-form" onSubmit={event => { event.preventDefault(); void saveModels(editor) }}>
         {editor.name === 'relay' && <p className="micro">通道路由前缀为 <code>relay/</code>。请在代理配置中填写上游地址。</p>}
+        {typeof editor.backup_key_count === 'number' && <section className="fallback-config" aria-label="自动切换配置">
+          <p className="micro">已配置备用 Key · {number(editor.backup_key_count)} 个</p>
+          <p className="micro">备用模型顺序</p>
+          {editor.fallback_models?.length ? <ol>
+            {editor.fallback_models.map(model => <li key={model}><code>{model}</code></li>)}
+          </ol> : <p className="micro">未配置备用模型</p>}
+        </section>}
         <label className="field">上游模型列表<textarea rows={10} value={list} onChange={event => setList(event.target.value)} /></label>
         {editError && <Notice>{editError}</Notice>}
         <div className="actions"><button className="btn-liquid-primary btn-sm" disabled={Boolean(saving)}>{saving ? '保存中…' : '保存模型列表'}</button>

@@ -18,6 +18,7 @@ interface StatsRow {
   date: string; alive: boolean; requests: number; cost: number; tokens?: number; tokens_total?: number;
   tokens_in: number; tokens_out: number; tokens_uncached: number; tokens_cached?: number; cached?: number;
   cache_hit_ratio?: number; fail: number; by_model: Record<string, number>; cache_observation?: Cache
+  fallback?: { requests: number; switches: number; failed_requests: number; by_reason: Record<string, number> }
 }
 interface Snapshot extends StatsRow {
   mode: string
@@ -257,6 +258,13 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
         <div className="actions missing-price-list">{missing.map(id => <a key={id} href={pricePath(id)} onClick={event => openPricing(event, id)}>{id}</a>)}</div>
       </div>}
       {Boolean(data?.skipped_records || data?.read_errors?.length) && <Notice tone="warn">统计覆盖不完整 · 跳过 {q(data?.skipped_records ?? 0)} 条记录 · 读取失败 {q(data?.read_errors?.length ?? 0)} 日</Notice>}
+
+      {!!today?.fallback?.requests && <div className="notice warn fallback-summary" role="status">
+        <AlertTriangle size={16} aria-hidden="true" />
+        <span>今日自动切换 {q(today.fallback.switches)} 次 · 涉及 {q(today.fallback.requests)} 个请求
+          {!!today.fallback.failed_requests && <> · {q(today.fallback.failed_requests)} 个最终失败</>}
+        </span>
+      </div>}
 
       {data && today && globalToday ? <>
         <div className="kpi-grid">{kpis.map(({ label, Icon, value, detail, title }) =>

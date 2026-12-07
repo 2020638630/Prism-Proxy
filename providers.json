@@ -1,6 +1,8 @@
 {
   "_note": "通用 OpenAI 兼容通道。路由规则：优先看 model 里的 `provider/` 前缀；没有前缀则按本文件 models 列表匹配。api_key_env 填环境变量名，本地服务可留空。改完无需重启。",
 
+  "_fallback_note": "聊天兼容通道可选 api_key_envs（环境变量名数组，排在原 api_key_env 后）和 fallback_models（按顺序填写已列入 models 的模型，推荐 provider/model）。仅首块前的明确可重试错误切换，最多 2 次。两个字段均可省略。",
+
   "_routing_example": [
     "ollama/qwen2.5:7b      → provider=ollama, 上游模型=qwen2.5:7b",
     "glm-4.5-air            → 命中 glm 的 models 列表，直接用短名",
