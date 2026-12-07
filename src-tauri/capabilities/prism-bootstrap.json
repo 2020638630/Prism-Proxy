@@ -1,0 +1,15 @@
+{
+  "identifier": "prism-bootstrap",
+  "description": "Controls for the packaged Prism startup and recovery page",
+  "webviews": ["main"],
+  "local": true,
+  "permissions": [
+    "allow-bootstrap-status",
+    "allow-retry-gateway",
+    "allow-pick-prism-root",
+    "allow-open-logs-dir",
+    "core:window:allow-minimize",
+    "core:window:allow-hide",
+    "core:window:allow-start-dragging"
+  ]
+}

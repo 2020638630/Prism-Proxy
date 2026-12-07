@@ -1,21 +1,37 @@
 use std::{
-    env,
-    io::Read,
+    env, fs,
+    io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Component, Path, PathBuf, Prefix},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
-use reqwest::blocking::{Client, Response};
+use dom_query::Document;
+use reqwest::{
+    blocking::{Client, Response},
+    StatusCode,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use windows_sys::Win32::Storage::FileSystem::{
+    MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
+    MOVEFILE_WRITE_THROUGH,
+};
 
 use crate::process::{listener, GatewayProcess};
 
 pub(crate) const PORT: u16 = 4000;
 pub(crate) const ORIGIN: &str = "http://127.0.0.1:4000";
 const MAX_RESPONSE: u64 = 256 * 1024;
+const MAX_ASSET: u64 = 8 * 1024 * 1024;
+const MAX_ASSETS: usize = 16;
 
 pub(crate) fn client() -> reqwest::Result<Client> {
     Client::builder()
@@ -71,6 +87,70 @@ fn prism_identity(schema: &Value) -> bool {
         && schema["paths"]["/local/colab-watchdog"]["get"].is_object()
 }
 
+fn entry_assets(page: &str) -> Option<Vec<String>> {
+    let document = Document::from(page);
+    if document.select("#root").is_empty() || !document.select("base[href]").is_empty() {
+        return None;
+    }
+    let mut assets = Vec::new();
+    let mut has_script = false;
+    for element in document.select("script[src], link[href]").iter() {
+        let (attribute, suffix) = if element.is("script") {
+            ("src", ".js")
+        } else {
+            let rel = element.attr("rel").unwrap_or_default();
+            if rel
+                .split_ascii_whitespace()
+                .any(|part| part.eq_ignore_ascii_case("stylesheet"))
+            {
+                ("href", ".css")
+            } else if rel.eq_ignore_ascii_case("modulepreload") {
+                ("href", ".js")
+            } else {
+                continue;
+            }
+        };
+        let Some(path) = element.attr(attribute) else {
+            continue;
+        };
+        let Some(rest) = path.strip_prefix("/assets/") else {
+            continue;
+        };
+        if path.len() > 512
+            || !rest
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"/-._".contains(&byte))
+            || rest.split('/').any(|part| matches!(part, "" | "." | ".."))
+            || !rest.ends_with(suffix)
+        {
+            return None;
+        }
+        has_script |= attribute == "src";
+        if !assets.iter().any(|asset| asset == path.as_ref()) {
+            assets.push(path.to_string());
+            if assets.len() > MAX_ASSETS {
+                return None;
+            }
+        }
+    }
+    has_script.then_some(assets)
+}
+
+fn asset_ready(client: &Client, origin: &str, path: &str) -> bool {
+    let Ok(response) = local_get(client, origin, path) else {
+        return false;
+    };
+    if response.status() != StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|size| size == 0 || size > MAX_ASSET)
+    {
+        return false;
+    }
+    io::copy(&mut response.take(MAX_ASSET + 1), &mut io::sink())
+        .is_ok_and(|size| (1..=MAX_ASSET).contains(&size))
+}
+
 fn readiness_at(client: &Client, origin: &str) -> Result<(), &'static str> {
     if !json_at(client, origin, "/healthz").is_some_and(|health| prism_health(&health))
         || !json_at(client, origin, "/openapi.json").is_some_and(|schema| prism_identity(&schema))
@@ -82,7 +162,8 @@ fn readiness_at(client: &Client, origin: &str) -> Result<(), &'static str> {
         .ok()
         .and_then(read_body)
         .and_then(|body| String::from_utf8(body).ok())
-        .is_some_and(|page| page.contains("id=\"root\"") && page.contains("/assets/"));
+        .and_then(|page| entry_assets(&page))
+        .is_some_and(|paths| paths.iter().all(|path| asset_ready(client, origin, path)));
     if !console {
         return Err("Prism 网关在线，但控制台资源未就绪。请先构建 frontend。");
     }
@@ -93,27 +174,199 @@ fn readiness(client: &Client) -> Result<(), &'static str> {
     readiness_at(client, ORIGIN)
 }
 
-fn usable_root(path: &Path) -> bool {
-    let local = matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)));
-    if !local || !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
-        return false;
-    }
-    path.join("prism_gateway.py").is_file()
-        && path.join(r".venv\Scripts\python.exe").is_file()
-        && path.join("web/dist/index.html").is_file()
+fn local_path(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        && path.is_absolute()
+        && !path.components().any(|part| part == Component::ParentDir)
 }
 
-fn project_root() -> Option<PathBuf> {
+fn reparse(metadata: &fs::Metadata) -> bool {
+    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+fn plain_path(path: &Path, directory: bool) -> bool {
+    local_path(path)
+        && path.ancestors().enumerate().all(|(index, component)| {
+            fs::symlink_metadata(component).is_ok_and(|meta| {
+                !reparse(&meta)
+                    && if index != 0 || directory {
+                        meta.is_dir()
+                    } else {
+                        meta.is_file()
+                    }
+            })
+        })
+}
+
+fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
+    if !local_path(path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let mut ancestors: Vec<_> = path.ancestors().collect();
+    ancestors.reverse();
+    ancestors
+        .into_iter()
+        .map(|directory| {
+            let handle = fs::OpenOptions::new()
+                .access_mode(0)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(directory)?;
+            let info = handle.metadata()?;
+            if !info.is_dir() || reparse(&info) {
+                return Err(io::Error::other(
+                    "directory redirects outside its checked name",
+                ));
+            }
+            Ok(handle)
+        })
+        .collect()
+}
+
+pub(crate) fn usable_root(path: &Path) -> bool {
+    [
+        "prism_gateway.py",
+        r".venv\Scripts\python.exe",
+        "web/dist/index.html",
+    ]
+    .iter()
+    .all(|entry| plain_path(&path.join(entry), false))
+}
+
+#[derive(Serialize, Deserialize)]
+struct DesktopConfig {
+    project_root: PathBuf,
+}
+
+pub(crate) struct RootChoice {
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) source: &'static str,
+}
+
+fn saved_root(config: &Path) -> Option<PathBuf> {
+    if !plain_path(config, false) {
+        return None;
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(config)
+        .ok()?;
+    if reparse(&file.metadata().ok()?) {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(32769).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 32768 {
+        return None;
+    }
+    let config: DesktopConfig = serde_json::from_slice(&bytes).ok()?;
+    Some(config.project_root)
+}
+
+pub(crate) fn project_root(config: &Path) -> RootChoice {
     if let Some(value) = env::var_os("PRISM_DESKTOP_ROOT").filter(|value| !value.is_empty()) {
         let path = PathBuf::from(value);
-        return usable_root(&path).then_some(path);
+        let usable = usable_root(&path);
+        return RootChoice {
+            source: if usable {
+                "环境变量 PRISM_DESKTOP_ROOT"
+            } else {
+                "环境变量 PRISM_DESKTOP_ROOT 无效"
+            },
+            path: usable.then_some(path),
+        };
     }
-    // Cargo and CI can use the executable's checkout. Installed copies can
-    // target a checkout explicitly without executing files from arbitrary cwd.
-    let exe = env::current_exe().ok()?;
-    exe.ancestors()
-        .find(|path| usable_root(path))
-        .map(Path::to_path_buf)
+    if let Some(path) = saved_root(config).filter(|path| usable_root(path)) {
+        return RootChoice {
+            path: Some(path),
+            source: "桌面已保存目录",
+        };
+    }
+    let path = env::current_exe().ok().and_then(|exe| {
+        exe.ancestors()
+            .find(|path| usable_root(path))
+            .map(Path::to_path_buf)
+    });
+    let source = if path.is_some() {
+        "程序位置自动检测"
+    } else {
+        "未配置可用目录"
+    };
+    RootChoice { path, source }
+}
+
+pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
+    if !usable_root(&root) || !local_path(config) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid project or config location",
+        ));
+    }
+    let directory = config.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let existing = directory
+        .ancestors()
+        .find(|part| fs::symlink_metadata(part).is_ok());
+    let _ancestors = pin_directory(existing.ok_or(io::ErrorKind::InvalidInput)?)?;
+    fs::create_dir_all(directory)?;
+    let _directory = pin_directory(directory)?;
+    if fs::symlink_metadata(config).is_ok_and(|meta| reparse(&meta) || !meta.is_file()) {
+        return Err(io::Error::other("unsafe desktop config path"));
+    }
+    let content = serde_json::to_vec(&DesktopConfig { project_root: root })?;
+    if content.len() > 32768 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "desktop config too large",
+        ));
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let temporary = config.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    let written = file.write_all(&content).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| {
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let source = wide(&temporary);
+        let destination = wide(config);
+        // The two names are local and in the same checked data directory.
+        if unsafe {
+            MoveFileExW(
+                source.as_ptr(),
+                destination.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+pub(crate) fn with_logs_dir<T>(root: &Path, open: impl FnOnce(&Path) -> T) -> Option<T> {
+    if !usable_root(root) {
+        return None;
+    }
+    let path = root.join("logs");
+    let _pinned = pin_directory(&path).ok()?;
+    Some(open(&path))
 }
 
 pub(crate) enum Gateway {
@@ -133,15 +386,26 @@ impl Gateway {
     }
 }
 
-pub(crate) fn start(client: &Client, closing: &AtomicBool) -> Result<Gateway, &'static str> {
+pub(crate) fn start(
+    client: &Client,
+    closing: &AtomicBool,
+    config: &Path,
+) -> Result<Gateway, &'static str> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
     let listening = listener(PORT).map_err(|_| "无法安全检查本机端口 4000。")?;
-    if listening.is_some()
-        || TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok()
-    {
-        return readiness(client).map(|()| Gateway::External);
+    if let Some(pid) = listening {
+        readiness(client)?;
+        return if listener(PORT).ok().flatten() == Some(pid) {
+            Ok(Gateway::External)
+        } else {
+            Err("端口 4000 的归属已变化，请重新检测。")
+        };
     }
-    let root = project_root()
+    if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
+        return Err("无法确认端口 4000 的监听进程，请重新检测。");
+    }
+    let root = project_root(config)
+        .path
         .ok_or("找不到已构建控制台并安装 Python 依赖的 Prism 目录。请设置 PRISM_DESKTOP_ROOT。")?;
     let process =
         GatewayProcess::spawn(&root).map_err(|_| "无法启动 Prism Python 网关。请检查虚拟环境。")?;
@@ -195,6 +459,35 @@ mod tests {
     use std::net::TcpListener;
 
     #[test]
+    fn saves_only_usable_roots_and_opens_only_their_logs_folder() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = env::temp_dir().join(format!("prism-desktop-config-{stamp}"));
+        let first = directory.join("first");
+        let second = directory.join("second");
+        let config = directory.join("app-data").join("desktop-config.json");
+        for path in [&first, &second] {
+            fs::create_dir_all(path.join(r".venv\Scripts")).unwrap();
+            fs::create_dir_all(path.join("web/dist")).unwrap();
+            fs::write(path.join(r".venv\Scripts\python.exe"), "").unwrap();
+            fs::write(path.join("web/dist/index.html"), "").unwrap();
+            fs::write(path.join("prism_gateway.py"), "").unwrap();
+        }
+        save_root(&config, first.clone()).unwrap();
+        assert_eq!(saved_root(&config).unwrap(), first);
+        save_root(&config, second.clone()).unwrap();
+        assert!(save_root(&config, directory.clone()).is_err());
+        assert_eq!(saved_root(&config).unwrap(), second);
+        assert!(with_logs_dir(&second, |_| panic!("missing directory")).is_none());
+        fs::create_dir(second.join("logs")).unwrap();
+        let selected = with_logs_dir(&second, Path::to_path_buf).unwrap();
+        assert_eq!(selected, second.join("logs"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn validates_prism_identity_and_does_not_accept_generic_health() {
         assert!(!prism_health(&json!({"ok": true})));
         assert!(prism_health(
@@ -213,13 +506,23 @@ mod tests {
 
     #[test]
     fn readiness_probes_dashboard_spa_when_root_returns_service_json() {
-        fn serve(dashboard_status: &str, dashboard_body: &str) -> (String, thread::JoinHandle<()>) {
+        fn serve(
+            dashboard_status: &str,
+            dashboard_body: &str,
+            assets: &[(&str, &str, &str)],
+        ) -> (String, thread::JoinHandle<()>) {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
             let origin = format!("http://{}", listener.local_addr().unwrap());
             let status = dashboard_status.to_string();
             let dash = dashboard_body.to_string();
+            let assets: Vec<_> = assets
+                .iter()
+                .map(|(path, status, body)| {
+                    (path.to_string(), status.to_string(), body.to_string())
+                })
+                .collect();
             let handle = thread::spawn(move || {
-                for _ in 0..3 {
+                for _ in 0..(3 + assets.len()) {
                     let (mut stream, _) = listener.accept().unwrap();
                     let mut line = String::new();
                     BufReader::new(&stream).read_line(&mut line).unwrap();
@@ -241,7 +544,11 @@ mod tests {
                             "application/json",
                             r#"{"service":"prism"}"#.to_string(),
                         ),
-                        _ => ("404 Not Found", "text/plain", String::new()),
+                        _ => {
+                            let asset = assets.iter().find(|(asset, _, _)| asset == path)
+                                .expect("only declared test assets may be probed");
+                            (asset.1.as_str(), "application/octet-stream", asset.2.clone())
+                        }
                     };
                     let reply = format!(
                         "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -254,16 +561,56 @@ mod tests {
         }
 
         let http = client().unwrap();
+        let html = r#"<!doctype html><div id='root'></div><script src='/assets/app.js'></script><link rel='stylesheet' href='/assets/app.css'>"#;
         let (ok_origin, ok_server) = serve(
             "200 OK",
-            "<!doctype html><div id=\"root\"></div><script src=\"/assets/app.js\"></script>",
+            html,
+            &[
+                ("/assets/app.js", "200 OK", "export {};"),
+                ("/assets/app.css", "200 OK", "body {}"),
+            ],
         );
         assert_eq!(readiness_at(&http, &ok_origin), Ok(()));
         ok_server.join().unwrap();
 
-        let (missing_origin, missing_server) =
-            serve("503 Service Unavailable", "<p>build frontend first</p>");
+        let (missing_origin, missing_server) = serve(
+            "503 Service Unavailable",
+            "<p>build frontend first</p>",
+            &[],
+        );
         assert!(readiness_at(&http, &missing_origin).is_err());
         missing_server.join().unwrap();
+
+        for (code, content) in [
+            ("404 Not Found", ""),
+            ("200 OK", ""),
+            ("206 Partial Content", "partial"),
+        ] {
+            let (origin, server) = serve(
+                "200 OK",
+                html,
+                &[
+                    ("/assets/app.js", "200 OK", "export {};"),
+                    ("/assets/app.css", code, content),
+                ],
+            );
+            assert!(readiness_at(&http, &origin).is_err());
+            server.join().unwrap();
+        }
+        let (origin, server) = serve("200 OK", html, &[("/assets/app.js", "404 Not Found", "")]);
+        assert!(readiness_at(&http, &origin).is_err());
+        server.join().unwrap();
+
+        for path in [
+            "/assets/../app.js",
+            "/assets/%2e%2e/app.js",
+            "/assets//app.js",
+            "/assets/app.js?next=1",
+            "https://example.invalid/assets/app.js",
+        ] {
+            let page = format!("<div id='root'></div><script src='{path}'></script>");
+            assert!(entry_assets(&page).is_none(), "{path}");
+        }
+        assert!(entry_assets("<base href='https://example.invalid/'><div id='root'></div><script src='/assets/app.js'></script>").is_none());
     }
 }

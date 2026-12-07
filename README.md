@@ -103,4 +103,4 @@ npm.cmd --prefix frontend run build
 npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
 ```
 
-NSIS 安装包位于 `src-tauri/target/release/bundle/nsis/`。桌面壳托管网关时仍需本机 Prism 目录及其 Python 虚拟环境。安装版可使用 `PRISM_DESKTOP_ROOT` 指向该目录，详细步骤见 [桌面端运行与排查](OPERATIONS.md#windows-桌面端)。
+Windows 技术用户版 `1.0.1` 的 NSIS 安装包位于 `src-tauri/target/release/bundle/nsis/`。托管网关需要包含 Python 虚拟环境和前端构建产物的本机 Prism 目录。可在引导页选择目录，或用 `PRISM_DESKTOP_ROOT` 显式指定。版本和 Git 短 SHA 可在引导页、托盘及桌面控制台核对。生成与核验 `SHA256SUMS.txt` 的步骤见 [桌面端运行与排查](OPERATIONS.md#windows-桌面端)。

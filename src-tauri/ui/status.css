@@ -1,4 +1,22 @@
-html { color-scheme: light dark; font: 16px "Segoe UI", sans-serif; }
-body { min-height: 100vh; margin: 0; display: grid; place-items: center; background: Canvas; color: CanvasText; }
-main { max-width: 36rem; padding: 2rem; }
-p { line-height: 1.6; }
+html { color-scheme: light dark; font: 15px "Segoe UI", sans-serif; }
+body { min-height: 100vh; margin: 0; display: grid; grid-template-rows: auto 1fr; background: Canvas; color: CanvasText; }
+.titlebar { display: flex; min-height: 44px; border-bottom: 1px solid GrayText; }
+#drag-region { flex: 1; align-content: center; padding-inline: 1rem; user-select: none; font-weight: 600; }
+.titlebar button { width: 46px; border: 0; background: Canvas; }
+main { width: min(36rem, calc(100% - 3rem)); margin: auto; padding-block: 2rem; }
+h1 { margin-block: 0 .75rem; }
+p { line-height: 1.55; overflow-wrap: anywhere; }
+.location { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 1rem; row-gap: .5rem; }
+.location dd { margin: 0; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: .75rem; }
+button { font: inherit; color: ButtonText; background: ButtonFace; cursor: pointer; }
+.actions button { min-height: 2.5rem; padding-inline: .75rem; border: 1px solid GrayText; border-radius: .5rem; }
+button:not(:disabled):hover { color: HighlightText; background: Highlight; }
+button:disabled { color: GrayText; cursor: default; }
+button:focus-visible { outline: 2px solid Highlight; outline-offset: -3px; }
+.build { margin-block: 1.5rem 0; color: GrayText; font-size: .8rem; }
+.build span { margin-inline-end: .4em; }
+@media (forced-colors: active) {
+  html, body { color: CanvasText; background: Canvas; }
+  .titlebar button { border-inline-start: 1px solid ButtonText; }
+}

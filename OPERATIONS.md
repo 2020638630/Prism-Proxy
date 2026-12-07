@@ -109,7 +109,9 @@ git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 
 ### 托管目录与端口
 
-`PRISM_DESKTOP_ROOT` 可设为已准备好的 Prism 目录绝对路径。该目录包含 `prism_gateway.py`、已安装项目依赖的 `.venv/Scripts/python.exe` 和 `npm --prefix frontend run build` 生成的 `web/dist/`。从仓库构建产物运行时，桌面壳也会沿可执行文件的父目录查找这三个入口。
+`1.0.1` 的托管目录需要包含 `prism_gateway.py`、已安装项目依赖的 `.venv/Scripts/python.exe` 和 `npm --prefix frontend run build` 生成的 `web/dist/`。查找顺序为显式设置的 `PRISM_DESKTOP_ROOT`、引导页保存的目录、可执行文件的父目录。引导页会显示生效目录及来源。选中有效目录后点「重新检测」。配置保存在 Tauri 应用数据目录下的 `desktop-config.json`。
+
+就绪检查确认网关身份后，从 `/dashboard` 获取入口 HTML，并验证同源 JS 和 CSS 入口存在。引导页的「打开日志目录」只打开生效项目的 `logs/`。缺少 WebView2 时，NSIS 使用在线安装引导。
 
 启动时会检查 `127.0.0.1:4000`。如果找到外部 Prism，控制台标注「外部实例」，托盘禁用重启按钮。发现无法识别的端口占用者时，状态页提示冲突。托管网关固定监听 `127.0.0.1:4000`，并读取仓库的 `.env` 用于模型、Key 等原有配置。需要其他监听地址或端口时，继续使用 Web 网关的启动方式。
 
@@ -136,3 +138,19 @@ npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
 $env:PRISM_DESKTOP_TEST_PYTHON = Join-Path $PWD '.venv\Scripts\python.exe'
 cargo test --locked --manifest-path src-tauri/Cargo.toml managed_python_exits_gracefully_and_reaps_its_child -- --ignored
 ```
+
+
+### 发行包溯源与校验
+
+从仓库根目录构建完成后，运行以下 PowerShell 命令，在 Release 目录生成 `SHA256SUMS.txt`。
+
+```powershell
+$release = Resolve-Path 'src-tauri/target/release'
+$entries = 'bundle/nsis/Prism_1.0.1_x64-setup.exe', 'prism-desktop.exe'
+$entries | ForEach-Object {
+  $item = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release $_)
+  '{0}  {1}' -f $item.Hash.ToLowerInvariant(), $_
+} | Set-Content -Encoding ascii (Join-Path $release 'SHA256SUMS.txt')
+```
+
+下载后用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 核对对应行。安装后对安装目录中的 `prism-desktop.exe` 计算 SHA-256，再核对引导页、托盘或控制台显示的 Git 短 SHA。工作区有改动的本地构建带 `-dirty` 后缀。正式分发时，使用干净提交重新构建并随包保存校验文件。

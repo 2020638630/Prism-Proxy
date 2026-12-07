@@ -2,6 +2,9 @@ mod gateway;
 mod process;
 
 use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, Sender},
@@ -10,20 +13,42 @@ use std::{
     thread,
 };
 
+use serde::Serialize;
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
-    webview::{NewWindowResponse, PageLoadEvent},
+    webview::NewWindowResponse,
     window::{Effect, EffectsBuilder},
     AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
     WindowEvent,
 };
 use tauri_plugin_window_state::StateFlags;
+use windows::{
+    core::PCWSTR,
+    Win32::{
+        Foundation::HWND,
+        System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx,
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+        },
+        UI::Shell::{
+            FileOpenDialog, IFileOpenDialog, SHOpenFolderAndSelectItems, SHParseDisplayName,
+            FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        },
+    },
+};
 
 use gateway::{Gateway, ORIGIN};
 
 const BOOTSTRAP: &str = "index.html";
 const HOME: &str = "/dashboard";
+const BUILD: &str = concat!(
+    "v",
+    env!("PRISM_BUILD_VERSION"),
+    " (",
+    env!("PRISM_GIT_SHA"),
+    ")"
+);
 
 #[derive(Clone, Copy)]
 enum Status {
@@ -49,6 +74,7 @@ impl Status {
 }
 
 enum Action {
+    Retry,
     Restart,
     Watchdog,
     Quit,
@@ -56,6 +82,7 @@ enum Action {
 
 struct Desktop {
     status: Mutex<Status>,
+    config: PathBuf,
     route: Mutex<&'static str>,
     closing: AtomicBool,
     can_exit: AtomicBool,
@@ -81,8 +108,10 @@ fn console_route(url: &Url) -> bool {
 fn bootstrap_url(url: &Url) -> bool {
     matches!(
         (url.scheme(), url.host_str()),
-        ("tauri", Some("localhost")) | ("http" | "https", Some("tauri.localhost"))
+        ("tauri", Some("localhost")) | ("http", Some("tauri.localhost"))
     ) && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
         && matches!(url.path(), "/" | "/index.html")
 }
 
@@ -108,9 +137,6 @@ fn show_route(app: &AppHandle, route: Option<&'static str>) {
     let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    if matches!(status, Status::Starting) {
-        return;
-    }
     if let Some(path) = route.filter(|_| status.ready()) {
         if window.url().is_ok_and(|url| console_route(&url)) {
             let script = format!(
@@ -125,21 +151,163 @@ fn show_route(app: &AppHandle, route: Option<&'static str>) {
     show(&window);
 }
 
-fn bootstrap_status(window: &WebviewWindow, status: Status) {
-    // In the packaged status page this only writes text, never markup.
-    let escaped = serde_json::to_string(status.label()).expect("serializable status");
-    let _ = window.eval(format!(
-        "(() => {{ const statusNode = document.getElementById('status'); if (statusNode) statusNode.textContent = {escaped}; }})();"
-    ));
+#[derive(Serialize)]
+struct BootstrapStatus {
+    status: &'static str,
+    busy: bool,
+    can_retry: bool,
+    source: &'static str,
+    root: Option<String>,
+    build: &'static str,
+    target: &'static str,
+}
+
+fn validate_bootstrap(window: &WebviewWindow) -> Result<(), &'static str> {
+    if window.label() == "main" && window.url().is_ok_and(|url| bootstrap_url(&url)) {
+        Ok(())
+    } else {
+        Err("此操作仅限 Prism 本地引导页。")
+    }
+}
+
+#[tauri::command]
+fn bootstrap_status(
+    window: WebviewWindow,
+    state: tauri::State<'_, Desktop>,
+) -> Result<BootstrapStatus, &'static str> {
+    validate_bootstrap(&window)?;
+    let status = *state.status.lock().unwrap();
+    let root = gateway::project_root(&state.config);
+    Ok(BootstrapStatus {
+        status: status.label(),
+        busy: matches!(status, Status::Starting),
+        can_retry: matches!(status, Status::Failed(_)) && !state.closing.load(Ordering::Acquire),
+        source: root.source,
+        root: root.path.map(|path| path.to_string_lossy().into_owned()),
+        build: BUILD,
+        target: env!("PRISM_BUILD_TARGET"),
+    })
+}
+
+#[tauri::command]
+fn retry_gateway(
+    window: WebviewWindow,
+    state: tauri::State<'_, Desktop>,
+) -> Result<(), &'static str> {
+    validate_bootstrap(&window)?;
+    let mut status = state.status.lock().unwrap();
+    if !matches!(*status, Status::Failed(_)) || state.closing.load(Ordering::Acquire) {
+        return Err("网关已在检测、已就绪或正在退出。");
+    }
+    state
+        .actions
+        .send(Action::Retry)
+        .map_err(|_| "无法重新检测网关。")?;
+    *status = Status::Starting;
+    Ok(())
+}
+
+struct ComApartment;
+impl ComApartment {
+    fn enter() -> windows::core::Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+        Ok(Self)
+    }
+}
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn select_project(owner: isize) -> windows::core::Result<Option<PathBuf>> {
+    let _com = ComApartment::enter()?;
+    // The OS returns a filesystem-only folder and allocates its path.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let flags =
+            dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+        dialog.SetOptions(flags)?;
+        if let Err(error) = dialog.Show(Some(HWND(owner as *mut _))) {
+            if error.code().0 as u32 == 0x800704C7 {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let directory = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(Some(directory))
+    }
+}
+
+#[tauri::command]
+async fn pick_prism_root(window: WebviewWindow) -> Result<bool, &'static str> {
+    validate_bootstrap(&window)?;
+    let owner = window.hwnd().map_err(|_| "无法获取目录选择器窗口。")?.0 as isize;
+    let selected = tauri::async_runtime::spawn_blocking(move || select_project(owner))
+        .await
+        .map_err(|_| "无法打开目录选择器。")?
+        .map_err(|_| "目录选择器未能完成。")?;
+    validate_bootstrap(&window)?;
+    let Some(path) = selected else {
+        return Ok(false);
+    };
+    if !gateway::usable_root(&path) {
+        return Err("请选择包含网关、项目 Python 虚拟环境和已构建前端的 Prism 目录。");
+    }
+    gateway::save_root(&window.state::<Desktop>().config, path)
+        .map_err(|_| "无法保存桌面目录配置。")?;
+    Ok(true)
+}
+
+fn show_folder(path: &Path) -> windows::core::Result<()> {
+    let _com = ComApartment::enter()?;
+    let name = path
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect::<Vec<_>>();
+    let mut item = std::ptr::null_mut();
+    // Passing a shell item opens the checked directory without a command line.
+    unsafe {
+        SHParseDisplayName(PCWSTR(name.as_ptr()), None::<&IBindCtx>, &mut item, 0, None)?;
+        let result = SHOpenFolderAndSelectItems(item, None, 0);
+        CoTaskMemFree(Some(item.cast()));
+        result
+    }
+}
+
+#[tauri::command]
+async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
+    validate_bootstrap(&window)?;
+    let choice = gateway::project_root(&window.state::<Desktop>().config);
+    let root = choice.path.ok_or("请先配置有效的 Prism 目录。")?;
+    tauri::async_runtime::spawn_blocking(move || {
+        gateway::with_logs_dir(&root, show_folder)
+            .ok_or_else(|| {
+                format!(
+                    "日志目录尚不存在或不是安全的本机目录：{}",
+                    root.join("logs").display()
+                )
+            })?
+            .map_err(|_| "无法打开日志目录。".into())
+    })
+    .await
+    .map_err(|_| "无法打开日志目录。")?
 }
 
 #[tauri::command]
 fn desktop_status(
     window: WebviewWindow,
     state: tauri::State<'_, Desktop>,
-) -> Result<&'static str, &'static str> {
+) -> Result<String, &'static str> {
     validate_console(&window)?;
-    Ok(state.status.lock().unwrap().label())
+    Ok(format!(
+        "{} · {BUILD}",
+        state.status.lock().unwrap().label()
+    ))
 }
 
 fn validate_console(window: &WebviewWindow) -> Result<(), &'static str> {
@@ -190,6 +358,7 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
     let dashboard = item("dashboard", "用量看板", true)?;
     let studio = item("studio", "Colab 算力", true)?;
     let gateway = item("gateway", Status::Starting.label(), false)?;
+    let build = item("build", BUILD, false)?;
     let watchdog = item("watchdog", "Colab 看门狗 · 点击查询", true)?;
     let restart = item("restart", "重启托管网关", false)?;
     let exit = item("exit", "退出 Prism", true)?;
@@ -197,13 +366,14 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
     let menu = Menu::with_items(
         app,
         &[
-            &toggle, &chat, &dashboard, &studio, &line, &gateway, &watchdog, &restart, &exit,
+            &toggle, &chat, &dashboard, &studio, &line, &gateway, &build, &watchdog, &restart,
+            &exit,
         ],
     )?;
     let tray = TrayIconBuilder::with_id("prism")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Prism")
+        .tooltip(format!("Prism {BUILD}"))
         .icon(
             app.default_window_icon()
                 .expect("bundled Prism icon")
@@ -267,9 +437,7 @@ fn update_status(app: &AppHandle, tray: &Tray, status: Status) {
             let _ = window.navigate(console_url(route));
             show(&window);
         } else if matches!(status, Status::Failed(_)) {
-            if window.url().is_ok_and(|url| bootstrap_url(&url)) {
-                bootstrap_status(&window, status);
-            } else {
+            if !window.url().is_ok_and(|url| bootstrap_url(&url)) {
                 let _ = window.navigate(bootstrap_address());
             }
             show(&window);
@@ -282,7 +450,8 @@ fn start_gateway(
     tray: &Tray,
     client: &reqwest::blocking::Client,
 ) -> Option<Gateway> {
-    match gateway::start(client, &app.state::<Desktop>().closing) {
+    let state = app.state::<Desktop>();
+    match gateway::start(client, &state.closing, &state.config) {
         Ok(instance) => {
             let status = if instance.is_managed() {
                 Status::Managed
@@ -300,19 +469,33 @@ fn start_gateway(
 }
 
 fn manage_gateway(app: AppHandle, tray: Tray, actions: Receiver<Action>) {
-    let client = match gateway::client() {
-        Ok(client) => Some(client),
-        Err(_) => {
-            update_status(&app, &tray, Status::Failed("无法初始化本机网关探测。"));
-            None
+    fn make_client(app: &AppHandle, tray: &Tray) -> Option<reqwest::blocking::Client> {
+        match gateway::client() {
+            Ok(client) => Some(client),
+            Err(_) => {
+                update_status(app, tray, Status::Failed("无法初始化本机网关探测。"));
+                None
+            }
         }
-    };
+    }
+    let mut client = make_client(&app, &tray);
     let mut gateway = client
         .as_ref()
         .and_then(|client| start_gateway(&app, &tray, client));
     while let Ok(action) = actions.recv() {
         match action {
             Action::Quit => break,
+            Action::Retry => {
+                if !app.state::<Desktop>().closing.load(Ordering::Acquire) && gateway.is_none() {
+                    update_status(&app, &tray, Status::Starting);
+                    if client.is_none() {
+                        client = make_client(&app, &tray);
+                    }
+                    gateway = client
+                        .as_ref()
+                        .and_then(|client| start_gateway(&app, &tray, client));
+                }
+            }
             Action::Watchdog => {
                 if let Some(client) = &client {
                     let _ = tray.watchdog.set_text(gateway::watchdog(client));
@@ -355,11 +538,19 @@ pub fn run() {
                 .with_state_flags(StateFlags::SIZE | StateFlags::POSITION | StateFlags::MAXIMIZED)
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![desktop_status, desktop_contrast])
+        .invoke_handler(tauri::generate_handler![
+            desktop_status,
+            desktop_contrast,
+            bootstrap_status,
+            retry_gateway,
+            pick_prism_root,
+            open_logs_dir
+        ])
         .setup(|app| {
             let (sender, actions) = mpsc::channel();
             app.manage(Desktop {
                 status: Mutex::new(Status::Starting),
+                config: app.path().app_data_dir()?.join("desktop-config.json"),
                 route: Mutex::new(HOME),
                 closing: AtomicBool::new(false),
                 can_exit: AtomicBool::new(false),
@@ -371,17 +562,9 @@ pub fn run() {
                 .transparent(true)
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 600.0)
-                .visible(false)
+                .visible(true)
                 .on_navigation(|url| bootstrap_url(url) || console_route(url))
                 .on_new_window(|_, _| NewWindowResponse::Deny)
-                .on_page_load(|window, payload| {
-                    if payload.event() == PageLoadEvent::Finished && bootstrap_url(payload.url()) {
-                        bootstrap_status(
-                            &window,
-                            *window.state::<Desktop>().status.lock().unwrap(),
-                        );
-                    }
-                })
                 .build()?;
             let tray = tray(app.handle())?;
             let app = app.handle().clone();
@@ -416,6 +599,44 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_permissions_are_exclusive_to_the_packaged_origin() {
+        let load = |source: &str| serde_json::from_str::<serde_json::Value>(source).unwrap();
+        let console = load(include_str!("../capabilities/prism-console.json"));
+        let startup = load(include_str!("../capabilities/prism-bootstrap.json"));
+        assert_eq!(console["local"], false);
+        assert_eq!(startup["local"], true);
+        assert!(startup.get("remote").is_none());
+        for permission in [
+            "allow-bootstrap-status",
+            "allow-retry-gateway",
+            "allow-pick-prism-root",
+            "allow-open-logs-dir",
+        ] {
+            assert!(startup["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == permission));
+            assert!(!console["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == permission));
+        }
+        for url in [
+            console_url("/dashboard"),
+            Url::parse("https://tauri.localhost/index.html").unwrap(),
+        ] {
+            assert!(!bootstrap_url(&url));
+        }
+        let config = load(include_str!("../tauri.conf.json"));
+        assert!(!config["app"]["security"]["csp"]
+            .as_str()
+            .unwrap()
+            .contains("unsafe-inline"));
+    }
 
     #[test]
     fn navigation_allows_only_fixed_console_origin_and_pages() {

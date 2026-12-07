@@ -1,4 +1,5 @@
 use std::{
+    env,
     ffi::{OsStr, OsString},
     io, mem,
     os::windows::{
@@ -28,8 +29,8 @@ use windows_sys::Win32::{
         },
         Threading::{
             CreateEventW, CreateProcessW, OpenProcess, ResumeThread, SetEvent, TerminateProcess,
-            WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
+            WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+            PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
         },
     },
 };
@@ -45,6 +46,8 @@ import sys
 import threading
 from ctypes import wintypes
 import dotenv
+# Isolation removes the current directory from sys.path. Add only the fixed, checked project root.
+sys.path.insert(0, os.getcwd())
 read_env = dotenv.load_dotenv
 def load_desktop_env(*args, **kwargs):
     if not args and not kwargs.get('dotenv_path') and not kwargs.get('stream'):
@@ -77,6 +80,43 @@ fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain([0]).collect()
 }
 
+fn child_environment(entries: impl Iterator<Item = (OsString, OsString)>) -> Vec<u16> {
+    let mut retained = Vec::new();
+    for (name, value) in entries {
+        let folded = name.to_string_lossy().to_uppercase();
+        if matches!(
+            folded.as_str(),
+            "PYTHONPATH"
+                | "PYTHONHOME"
+                | "PYTHONUSERBASE"
+                | "PYTHONSTARTUP"
+                | "VIRTUAL_ENV"
+                | "CONDA_PREFIX"
+                | "CONDA_DEFAULT_ENV"
+                | "CONDA_SHLVL"
+                | "PIP_PREFIX"
+                | "__PYVENV_LAUNCHER__"
+        ) || folded.starts_with("CONDA_PREFIX_")
+        {
+            continue;
+        }
+        retained.push((folded, name, value));
+    }
+    retained.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut block = Vec::new();
+    for (_, name, value) in retained {
+        block.extend(name.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     if handle.is_null() {
         Err(io::Error::last_os_error())
@@ -105,11 +145,12 @@ impl GatewayProcess {
         let stop_name = format!(r"Local\Prism.Stop.{}.{stamp}", std::process::id());
         let mut command = OsString::from("\"");
         command.push(python.as_os_str());
-        command.push(format!("\" -u -c \"{PYTHON}\" \"{stop_name}\""));
+        command.push(format!("\" -I -u -c \"{PYTHON}\" \"{stop_name}\""));
         let mut command = wide(command);
         let python = wide(python);
         let cwd = wide(root);
         let event_name = wide(stop_name);
+        let environment = child_environment(env::vars_os());
 
         // Start suspended so the Python venv launcher cannot create children
         // before it belongs to the kill-on-close job.
@@ -143,8 +184,8 @@ impl GatewayProcess {
                 ptr::null(),
                 ptr::null(),
                 0,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW,
-                ptr::null(),
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+                environment.as_ptr().cast(),
                 cwd.as_ptr(),
                 &info,
                 &mut child,
@@ -277,6 +318,28 @@ pub(crate) fn listener(port: u16) -> io::Result<Option<u32>> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn child_environment_removes_interpreter_overrides_case_insensitively() {
+        let fields = [
+            ("pythonpath", "ignored"),
+            ("PYTHONHOME", "ignored"),
+            ("VIRTUAL_ENV", "ignored"),
+            ("Conda_prefix_2", "ignored"),
+            ("PiP_Prefix", "ignored"),
+            ("Prism_Test", "keep"),
+            ("SystemRoot", "keep"),
+        ];
+        let block = super::child_environment(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.into(), value.into())),
+        );
+        assert_eq!(
+            String::from_utf16(&block).unwrap(),
+            "Prism_Test=keep\0SystemRoot=keep\0\0"
+        );
+    }
+
+    #[test]
     fn identifies_local_listener_process() {
         let socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         assert_eq!(
@@ -301,6 +364,9 @@ import signal
 import subprocess
 import sys
 import time
+import os
+assert sys.flags.isolated == 1
+assert not {'PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'PIP_PREFIX'}.intersection(os.environ)
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])
 stopping = False
 def stop(*args):

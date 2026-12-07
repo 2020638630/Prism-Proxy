@@ -5,12 +5,28 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Prism · 本地网关</title>
   <link rel="stylesheet" href="status.css">
+  <script src="bootstrap.js" defer></script>
 </head>
 <body>
+  <header class="titlebar">
+    <span id="drag-region">Prism</span>
+    <button id="minimize" type="button" aria-label="最小化" title="最小化">−</button>
+    <button id="hide" type="button" aria-label="收起到托盘" title="收起到托盘">×</button>
+  </header>
   <main>
-    <h1>Prism</h1>
+    <h1>本地网关</h1>
     <p id="status" role="status">正在检查本地网关…</p>
-    <p>可在系统托盘打开控制台或退出 Prism。</p>
+    <dl class="location">
+      <dt>目录来源</dt><dd id="source">正在读取…</dd>
+      <dt>生效目录</dt><dd id="root">—</dd>
+    </dl>
+    <div class="actions">
+      <button id="retry" type="button" disabled>重新检测</button>
+      <button id="pick" type="button" disabled>选择 Prism 目录…</button>
+      <button id="logs" type="button" disabled>打开日志目录</button>
+    </div>
+    <p id="notice" role="status" hidden></p>
+    <p class="build"><span id="build"></span> <span id="target"></span></p>
   </main>
 </body>
 </html>
