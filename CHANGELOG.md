@@ -2,6 +2,12 @@
 
 本文件记录 Prism 已发布的主要变更，采用 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 的分组。发布记录以提交标识。
 
+## [1.1.0] - Windows x64 独立安装包
+
+- NSIS 安装包内置锁定版本的 CPython 3.12、网关和控制台，安装端无需准备 Python、Node 或 Rust。
+- 桌面端按外部实例、开发者指定目录、内置运行时的顺序启动。内置程序资源与 Tauri 用户数据目录分离。
+- 发布流水线验证独立运行时启动并生成安装包、桌面 EXE 和 SHA-256 清单。参见 [构建与干净机验收](OPERATIONS.md#windows-桌面端)。
+
 ## [1.0.1] - Windows 技术用户版
 
 - 就绪检查验证控制台引用的同源 JS 和 CSS 入口实际可读。缺少入口文件时显示引导页。

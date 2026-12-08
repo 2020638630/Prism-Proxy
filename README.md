@@ -93,14 +93,8 @@ npm --prefix frontend run test:preview
 
 ## Windows 原生桌面端
 
-Prism 桌面壳用系统 WebView2 打开同一个本地控制台。它可以复用已运行的 Prism，也可以从本机 Prism 目录启动网关。托盘提供 AI 对话、用量看板、Colab 算力和托管网关重启入口。
+Windows 10/11 x64 可安装 `Prism_1.1.0_x64-setup.exe`。安装包含独立 CPython、网关与控制台，安装机器无需预装 Python、Node 或 Rust。缺少 WebView2 时，安装程序通过在线引导获取运行时。
 
-在 Windows 上安装 Rust MSVC 工具链、Visual Studio C++ Build Tools、Windows SDK 和 WebView2 Runtime 后，从仓库根目录执行以下命令。
+Prism 优先复用已运行的本机网关，其次使用显式设置或保存的开发目录，最后使用内置运行时。版本和 Git 短 SHA 可在引导页、托盘及桌面控制台核对。
 
-```powershell
-npm.cmd --prefix frontend ci
-npm.cmd --prefix frontend run build
-npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
-```
-
-Windows 技术用户版 `1.0.1` 的 NSIS 安装包位于 `src-tauri/target/release/bundle/nsis/`。托管网关需要包含 Python 虚拟环境和前端构建产物的本机 Prism 目录。可在引导页选择目录，或用 `PRISM_DESKTOP_ROOT` 显式指定。版本和 Git 短 SHA 可在引导页、托盘及桌面控制台核对。生成与核验 `SHA256SUMS.txt` 的步骤见 [桌面端运行与排查](OPERATIONS.md#windows-桌面端)。
+从源码构建需要 Python 3.12+、Node 22、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。安装包产出在 `src-tauri/target/release/bundle/nsis/`。构建、SHA-256 核验、Windows Sandbox 验收及开源签名步骤见 [运行手册](OPERATIONS.md#windows-桌面端)。

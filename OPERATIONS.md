@@ -109,11 +109,13 @@ git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 
 ### 托管目录与端口
 
-`1.0.1` 的托管目录需要包含 `prism_gateway.py`、已安装项目依赖的 `.venv/Scripts/python.exe` 和 `npm --prefix frontend run build` 生成的 `web/dist/`。查找顺序为显式设置的 `PRISM_DESKTOP_ROOT`、引导页保存的目录、可执行文件的父目录。引导页会显示生效目录及来源。选中有效目录后点「重新检测」。配置保存在 Tauri 应用数据目录下的 `desktop-config.json`。
+启动时先检查 `127.0.0.1:4000`。通过身份及监听进程校验的 Prism 会被复用，控制台标记「外部实例」，托盘禁用重启。无法识别的端口占用会显示冲突。
 
-就绪检查确认网关身份后，从 `/dashboard` 获取入口 HTML，并验证同源 JS 和 CSS 入口存在。引导页的「打开日志目录」只打开生效项目的 `logs/`。缺少 WebView2 时，NSIS 使用在线安装引导。
+没有外部实例时，桌面壳依次查找 `PRISM_DESKTOP_ROOT`、引导页保存的目录和内置运行时。开发目录须包含 `prism_gateway.py`、`.venv/Scripts/python.exe` 和已构建的 `web/dist/`。源码树中的开发构建也支持从可执行文件的祖先目录发现项目。
 
-启动时会检查 `127.0.0.1:4000`。如果找到外部 Prism，控制台标注「外部实例」，托盘禁用重启按钮。发现无法识别的端口占用者时，状态页提示冲突。托管网关固定监听 `127.0.0.1:4000`，并读取仓库的 `.env` 用于模型、Key 等原有配置。需要其他监听地址或端口时，继续使用 Web 网关的启动方式。
+独立安装版从安装目录的 `runtime/` 启动 Python，`app/` 提供只读程序和模板。用户状态保存在 Tauri 应用数据目录，默认是 `%APPDATA%\io.prismproxy.desktop`，包括 `.env`、模型配置、会话、账本和 `logs/proxy.log`。引导页的「打开日志目录」使用同一数据目录。桌面托管固定监听 `127.0.0.1:4000`，其他监听配置继续通过 Web 网关直跑使用。
+
+就绪检查会访问 `/healthz`、`/openapi.json`、`/dashboard` 及其同源 JS 和 CSS 入口。缺少 WebView2 时，NSIS 使用在线安装引导。Colab 本地可连接已启动的隧道。使用本机脚本管理 Colab 时，需在用户可写目录单独配置 `COLAB_CLI_PATH` 和 `STUDIO_SHARE_SCRIPT_PATH`。
 
 ### 窗口与托盘操作
 
@@ -122,35 +124,51 @@ git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 - 「Colab 看门狗」点击后读取当前状态，下一次打开托盘菜单可见结果。启动或释放 Colab 算力仍在控制台进行。
 - 桌面主窗口只导航到固定的本地控制台页面，窗口能力只授予 `127.0.0.1:4000` 的主 WebView。如需打开外部链接，请复制链接到系统浏览器。
 
-### 独立验证
+### 构建 1.1.0 独立安装包
 
-在仓库根目录执行以下命令。
+在 Windows x64 构建机安装 Python 3.12+、Node 22、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。然后在仓库根目录执行。
 
 ```powershell
-cargo check --locked --manifest-path src-tauri/Cargo.toml
-cargo test --locked --manifest-path src-tauri/Cargo.toml
+npm.cmd --prefix frontend ci
+npm.cmd --prefix frontend run build
+python -I -B tools/bundle_runtime.py
 npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
 ```
 
-如需实测 Windows Job 的优雅退出与子进程回收，可用项目虚拟环境运行合成网关用例。该用例不会占用服务端口。
+如果本机正在运行网关，可用 `npm.cmd --prefix frontend run build -- --outDir "$env:TEMP/prism-m7-web" --emptyOutDir` 构建到临时目录，再用 `python -I -B tools/bundle_runtime.py --web-dist "$env:TEMP/prism-m7-web"` 组装。打包脚本验证锁定的 CPython 归档和依赖轮子的 SHA-256，并用独立解释器执行导入和随机回环端口启动探测。组装结果和清单位于被 Git 忽略的 `src-tauri/runtime-bundle/`。
+
+发布流水线仅在 `v*` 标签推送或手动触发时构建。手动触发上传 Actions 工件，版本匹配的标签构建通过后发布安装程序、桌面 EXE 和 `SHA256SUMS.txt`。普通 `cargo check --locked` 与 `cargo test --locked` 可在尚未组装资源的开发目录执行。
+
+验证 Windows Job 的优雅退出和子进程回收，可从项目虚拟环境运行合成网关用例。该用例不占用服务端口。
 
 ```powershell
 $env:PRISM_DESKTOP_TEST_PYTHON = Join-Path $PWD '.venv\Scripts\python.exe'
-cargo test --locked --manifest-path src-tauri/Cargo.toml managed_python_exits_gracefully_and_reaps_its_child -- --ignored
+cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored managed_python_exits_gracefully_and_reaps_its_child
 ```
-
 
 ### 发行包溯源与校验
 
-从仓库根目录构建完成后，运行以下 PowerShell 命令，在 Release 目录生成 `SHA256SUMS.txt`。
+在仓库根目录运行以下命令，在 Release 目录生成 `SHA256SUMS.txt`。
 
 ```powershell
 $release = Resolve-Path 'src-tauri/target/release'
-$entries = 'bundle/nsis/Prism_1.0.1_x64-setup.exe', 'prism-desktop.exe'
+$entries = 'bundle/nsis/Prism_1.1.0_x64-setup.exe', 'prism-desktop.exe'
 $entries | ForEach-Object {
   $item = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release $_)
   '{0}  {1}' -f $item.Hash.ToLowerInvariant(), $_
 } | Set-Content -Encoding ascii (Join-Path $release 'SHA256SUMS.txt')
 ```
 
-下载后用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 核对对应行。安装后对安装目录中的 `prism-desktop.exe` 计算 SHA-256，再核对引导页、托盘或控制台显示的 Git 短 SHA。工作区有改动的本地构建带 `-dirty` 后缀。正式分发时，使用干净提交重新构建并随包保存校验文件。
+下载后用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 核对对应行。安装后对安装目录中的 `prism-desktop.exe` 校验哈希，再核对引导页、托盘或控制台显示的 Git 短 SHA。本地工作区有变更时，构建短 SHA 带 `-dirty` 后缀。正式分发时，使用干净提交重新构建并随包保存校验文件。
+
+### Windows Sandbox 验收
+
+1. 在启用了 Windows Sandbox 的 Windows 10/11 x64 上打开干净会话。把安装包和校验清单复制到沙盒并核对 SHA-256。用 `where.exe python`、`where.exe node`、`where.exe cargo` 检查路径。系统自带的 Python 商店别名不代表安装了 Python。
+2. 双击安装包并从开始菜单打开 Prism。检查首次配置引导、控制台资源和 Tauri 应用数据目录中的日志。若需下载 WebView2，沙盒应有网络。
+3. 用隔离测试配置检查托盘重启和退出后端口是否释放。覆盖安装后检查模型配置和会话仍在。最后卸载，确认桌面和托管进程均已退出。
+
+### 签名与 ARM64
+
+可在公开发布页、许可证和构建流程准备好后，向 SignPath Foundation 申请免费 OSS 签名，提交项目地址、发行下载地址及构建与签名说明。获批后，将签名纳入发布流程并对签名后的文件重新计算 SHA-256。可信签名能显示发布者并积累信誉，SmartScreen 对新二进制仍可能提示。见 [SignPath OSS 条件](https://signpath.org/terms) 和 [Microsoft SmartScreen 信誉说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)。
+
+当前发布目标为 Windows x64。后续 Windows ARM64 需要独立锁定原生 CPython 与依赖轮子，使用 ARM64 MSVC 目标构建，并在 ARM64 Windows 上验收安装、启动、退出和升级。

@@ -49,17 +49,22 @@ import dotenv
 # Isolation removes the current directory from sys.path. Add only the fixed, checked program directory.
 program = os.environ['PRISM_APP_DIR']
 data = os.environ['PRISM_DATA_DIR']
+bundled = sys.argv[2] == 'bundled'
+path_overrides = ('ENV_FILE', 'PROVIDERS_FILE', 'PRICES_FILE', 'USAGE_DIR', 'SIG_CACHE_FILE')
 sys.path.insert(0, program)
 read_env = dotenv.load_dotenv
 def load_desktop_env(*args, **kwargs):
     if not args and not kwargs.get('dotenv_path') and not kwargs.get('stream'):
         selected = os.path.join(data, '.env')
-        kwargs['dotenv_path'] = os.environ.get('ENV_FILE') or (
+        kwargs['dotenv_path'] = selected if bundled else os.environ.get('ENV_FILE') or (
             selected if os.path.lexists(selected) else os.path.join(program, '.env')
         )
     try:
         return read_env(*args, **kwargs)
     finally:
+        if bundled:
+            for name in path_overrides:
+                os.environ.pop(name, None)
         os.environ['PRISM_APP_DIR'] = program
         os.environ['PRISM_DATA_DIR'] = data
         os.environ['PROXY_HOST'] = '127.0.0.1'
@@ -140,11 +145,12 @@ pub(crate) struct GatewayProcess {
 }
 
 impl GatewayProcess {
-    pub(crate) fn spawn(root: &Path, data: &Path) -> io::Result<Self> {
-        Self::spawn_python(&root.join(r".venv\Scripts\python.exe"), root, data)
-    }
-
-    fn spawn_python(python: &Path, root: &Path, data: &Path) -> io::Result<Self> {
+    pub(crate) fn spawn(
+        python: &Path,
+        root: &Path,
+        data: &Path,
+        bundled: bool,
+    ) -> io::Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -152,7 +158,10 @@ impl GatewayProcess {
         let stop_name = format!(r"Local\Prism.Stop.{}.{stamp}", std::process::id());
         let mut command = OsString::from("\"");
         command.push(python.as_os_str());
-        command.push(format!("\" -I -B -u -c \"{PYTHON}\" \"{stop_name}\""));
+        let mode = if bundled { "bundled" } else { "project" };
+        command.push(format!(
+            "\" -I -B -u -c \"{PYTHON}\" \"{stop_name}\" {mode}"
+        ));
         let mut command = wide(command);
         let python = wide(python);
         let cwd = wide(root);
@@ -164,6 +173,16 @@ impl GatewayProcess {
                     !overrides
                         .iter()
                         .any(|(name, _)| key.eq_ignore_ascii_case(name))
+                        && !(bundled
+                            && [
+                                "ENV_FILE",
+                                "PROVIDERS_FILE",
+                                "PRICES_FILE",
+                                "USAGE_DIR",
+                                "SIG_CACHE_FILE",
+                            ]
+                            .iter()
+                            .any(|name| key.eq_ignore_ascii_case(name)))
                 })
                 .chain(overrides.map(|(name, path)| (name.into(), path.as_os_str().into()))),
         );
@@ -377,7 +396,7 @@ mod tests {
         fs::write(root.join(".env"), "PRISM_TEST_SENTINEL=legacy\n").unwrap();
         fs::write(
             data.join(".env"),
-            "PRISM_TEST_SENTINEL=separate\nPROXY_PORT=4100\n",
+            "PRISM_TEST_SENTINEL=separate\nPROXY_PORT=4100\nUSAGE_DIR=unsafe\n",
         )
         .unwrap();
         fs::write(
@@ -395,6 +414,7 @@ assert Path(os.environ['PRISM_DATA_DIR']) == Path.cwd() / 'user-data'
 load_dotenv(override=True)
 assert os.environ.get('PRISM_TEST_SENTINEL') == 'separate'
 assert os.environ.get('PROXY_PORT') == '4000'
+assert sys.argv[2] == 'bundled' and 'USAGE_DIR' not in os.environ
 assert sys.flags.isolated == 1 and sys.dont_write_bytecode
 assert not {'PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'PIP_PREFIX'}.intersection(os.environ)
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])
@@ -414,7 +434,7 @@ finally:
 "#,
         )
         .unwrap();
-        let process = GatewayProcess::spawn_python(Path::new(&python), &root, &data).unwrap();
+        let process = GatewayProcess::spawn(Path::new(&python), &root, &data, true).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         let child_pid: u32 = loop {
             if let Some(pid) = fs::read_to_string(root.join("started"))

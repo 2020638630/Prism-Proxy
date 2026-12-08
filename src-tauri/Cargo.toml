@@ -1,6 +1,6 @@
 [package]
 name = "prism-desktop"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 
 [lib]
@@ -8,6 +8,7 @@ name = "prism_desktop"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+serde_json = "1"
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }

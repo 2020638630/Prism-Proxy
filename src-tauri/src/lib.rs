@@ -83,6 +83,7 @@ enum Action {
 struct Desktop {
     status: Mutex<Status>,
     config: PathBuf,
+    resources: PathBuf,
     route: Mutex<&'static str>,
     closing: AtomicBool,
     can_exit: AtomicBool,
@@ -177,13 +178,21 @@ fn bootstrap_status(
 ) -> Result<BootstrapStatus, &'static str> {
     validate_bootstrap(&window)?;
     let status = *state.status.lock().unwrap();
-    let root = gateway::project_root(&state.config);
+    let root = gateway::project_root(&state.config, &state.resources);
     Ok(BootstrapStatus {
         status: status.label(),
         busy: matches!(status, Status::Starting),
         can_retry: matches!(status, Status::Failed(_)) && !state.closing.load(Ordering::Acquire),
-        source: root.source,
-        root: root.path.map(|path| path.to_string_lossy().into_owned()),
+        source: if matches!(status, Status::External) {
+            "外部实例"
+        } else {
+            root.source
+        },
+        root: if matches!(status, Status::External) {
+            None
+        } else {
+            root.path.map(|path| path.to_string_lossy().into_owned())
+        },
         build: BUILD,
         target: env!("PRISM_BUILD_TARGET"),
     })
@@ -283,13 +292,12 @@ fn show_folder(path: &Path) -> windows::core::Result<()> {
 async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
     validate_bootstrap(&window)?;
     let state = window.state::<Desktop>();
-    let choice = gateway::project_root(&state.config);
+    let choice = gateway::project_root(&state.config, &state.resources);
     let data = choice
         .data_dir(&state.config)
         .ok_or("请先配置有效的 Prism 程序与数据目录。")?;
-    let root = choice.path.ok_or("请先配置有效的 Prism 目录。")?;
     tauri::async_runtime::spawn_blocking(move || {
-        gateway::with_logs_dir(&root, &data, show_folder)
+        gateway::with_logs_dir(&data, show_folder)
             .ok_or_else(|| {
                 format!(
                     "日志目录尚不存在或不是安全的本机目录：{}",
@@ -455,7 +463,7 @@ fn start_gateway(
     client: &reqwest::blocking::Client,
 ) -> Option<Gateway> {
     let state = app.state::<Desktop>();
-    match gateway::start(client, &state.closing, &state.config) {
+    match gateway::start(client, &state.closing, &state.config, &state.resources) {
         Ok(instance) => {
             let status = if instance.is_managed() {
                 Status::Managed
@@ -555,6 +563,7 @@ pub fn run() {
             app.manage(Desktop {
                 status: Mutex::new(Status::Starting),
                 config: app.path().app_data_dir()?.join("desktop-config.json"),
+                resources: app.path().resource_dir()?,
                 route: Mutex::new(HOME),
                 closing: AtomicBool::new(false),
                 can_exit: AtomicBool::new(false),

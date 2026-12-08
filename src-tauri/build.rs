@@ -1,4 +1,8 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn git(args: &[&str]) -> Option<String> {
     let output = Command::new("git")
@@ -12,7 +16,34 @@ fn git(args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().into())
 }
 
+fn configure_resources() {
+    let bundle = Path::new("runtime-bundle");
+    println!("cargo:rerun-if-changed=runtime-bundle/manifest.json");
+    let assembled = [
+        "manifest.json",
+        "runtime/python.exe",
+        "app/prism_gateway.py",
+        "app/web/dist/index.html",
+    ]
+    .iter()
+    .all(|entry| bundle.join(entry).is_file());
+    if assembled {
+        return;
+    }
+    assert_ne!(
+        env::var("PROFILE").as_deref(), Ok("release"),
+        "Assemble the standalone resources with python tools/bundle_runtime.py before building a release."
+    );
+    // Source-tree checks must run without downloading or staging a runtime.
+    let mut config = env::var("TAURI_CONFIG")
+        .map(|value| serde_json::from_str::<serde_json::Value>(&value).expect("valid TAURI_CONFIG"))
+        .unwrap_or_else(|_| serde_json::json!({}));
+    config["bundle"]["resources"] = serde_json::Value::Null;
+    env::set_var("TAURI_CONFIG", config.to_string());
+}
+
 fn main() {
+    configure_resources();
     let sha = git(&["rev-parse", "--short=12", "HEAD"])
         .filter(|sha| sha.len() == 12 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .and_then(|sha| {

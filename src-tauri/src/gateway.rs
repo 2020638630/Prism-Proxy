@@ -238,25 +238,74 @@ struct DesktopConfig {
     project_root: PathBuf,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProgramMode {
+    Project,
+    SavedProject,
+    Bundled,
+}
+
 pub(crate) struct RootChoice {
     pub(crate) path: Option<PathBuf>,
     pub(crate) source: &'static str,
-    use_app_data: bool,
+    mode: ProgramMode,
 }
 
 impl RootChoice {
     pub(crate) fn data_dir(&self, config: &Path) -> Option<PathBuf> {
         let root = self.path.as_ref()?;
+        if self.mode == ProgramMode::Bundled {
+            let data = config.parent()?;
+            let resources = root.parent()?;
+            let overlaps = data
+                .ancestors()
+                .any(|path| path.as_os_str().eq_ignore_ascii_case(resources.as_os_str()));
+            return (local_path(data) && !overlaps).then(|| data.to_path_buf());
+        }
         let data =
             if let Some(value) = env::var_os("PRISM_DATA_DIR").filter(|value| !value.is_empty()) {
                 PathBuf::from(value)
-            } else if self.use_app_data {
+            } else if self.mode == ProgramMode::SavedProject {
                 config.parent()?.to_path_buf()
             } else {
                 root.clone()
             };
         local_path(&data).then_some(data)
     }
+
+    fn python(&self) -> Option<PathBuf> {
+        let root = self.path.as_ref()?;
+        Some(if self.mode == ProgramMode::Bundled {
+            root.parent()?.join("runtime/python.exe")
+        } else {
+            root.join(r".venv\Scripts\python.exe")
+        })
+    }
+}
+
+fn usable_bundle(resources: &Path) -> bool {
+    [
+        "app/prism_gateway.py",
+        "app/providers.json",
+        "app/prices.json",
+        "app/web/dist/index.html",
+        "runtime/python.exe",
+        "runtime/python312.dll",
+        "runtime/Lib/os.py",
+    ]
+    .iter()
+    .all(|item| plain_path(&resources.join(item), false))
+}
+
+pub(crate) fn project_root(config: &Path, resources: &Path) -> RootChoice {
+    discover_root(
+        config,
+        resources,
+        env::var_os("PRISM_DESKTOP_ROOT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        env::current_exe().ok().as_deref(),
+    )
 }
 
 fn saved_root(config: &Path) -> Option<PathBuf> {
@@ -280,9 +329,13 @@ fn saved_root(config: &Path) -> Option<PathBuf> {
     Some(config.project_root)
 }
 
-pub(crate) fn project_root(config: &Path) -> RootChoice {
-    if let Some(value) = env::var_os("PRISM_DESKTOP_ROOT").filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
+fn discover_root(
+    config: &Path,
+    resources: &Path,
+    explicit: Option<PathBuf>,
+    development_exe: Option<&Path>,
+) -> RootChoice {
+    if let Some(path) = explicit {
         let usable = usable_root(&path);
         return RootChoice {
             source: if usable {
@@ -291,17 +344,25 @@ pub(crate) fn project_root(config: &Path) -> RootChoice {
                 "环境变量 PRISM_DESKTOP_ROOT 无效"
             },
             path: usable.then_some(path),
-            use_app_data: false,
+            mode: ProgramMode::Project,
         };
     }
     if let Some(path) = saved_root(config).filter(|path| usable_root(path)) {
         return RootChoice {
             path: Some(path),
             source: "桌面已保存目录",
-            use_app_data: true,
+            mode: ProgramMode::SavedProject,
         };
     }
-    let path = env::current_exe().ok().and_then(|exe| {
+    if usable_bundle(resources) {
+        return RootChoice {
+            path: Some(resources.join("app")),
+            source: "内置独立运行时",
+            mode: ProgramMode::Bundled,
+        };
+    }
+    // Preserve source-tree development builds without an assembled bundle.
+    let path = development_exe.and_then(|exe| {
         exe.ancestors()
             .find(|path| usable_root(path))
             .map(Path::to_path_buf)
@@ -309,12 +370,12 @@ pub(crate) fn project_root(config: &Path) -> RootChoice {
     let source = if path.is_some() {
         "程序位置自动检测"
     } else {
-        "未配置可用目录"
+        "未找到完整内置运行时或开发目录"
     };
     RootChoice {
         path,
         source,
-        use_app_data: false,
+        mode: ProgramMode::Project,
     }
 }
 
@@ -382,14 +443,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     result
 }
 
-pub(crate) fn with_logs_dir<T>(
-    root: &Path,
-    data: &Path,
-    open: impl FnOnce(&Path) -> T,
-) -> Option<T> {
-    if !usable_root(root) {
-        return None;
-    }
+pub(crate) fn with_logs_dir<T>(data: &Path, open: impl FnOnce(&Path) -> T) -> Option<T> {
     let path = data.join("logs");
     let _pinned = pin_directory(&path).ok()?;
     Some(open(&path))
@@ -416,6 +470,7 @@ pub(crate) fn start(
     client: &Client,
     closing: &AtomicBool,
     config: &Path,
+    resources: &Path,
 ) -> Result<Gateway, &'static str> {
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
     let listening = listener(PORT).map_err(|_| "无法安全检查本机端口 4000。")?;
@@ -430,17 +485,23 @@ pub(crate) fn start(
     if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
         return Err("无法确认端口 4000 的监听进程，请重新检测。");
     }
-    let choice = project_root(config);
+    let choice = project_root(config, resources);
     let root = choice
         .path
         .as_ref()
-        .ok_or("找不到已构建控制台并安装 Python 依赖的 Prism 目录。请设置 PRISM_DESKTOP_ROOT。")?;
+        .ok_or("无法定位完整的内置运行时或可用开发目录。")?;
     let data = choice
         .data_dir(config)
         .ok_or("PRISM_DATA_DIR 必须是本机绝对路径。")?;
     let _pinned = pin_directory(root).map_err(|_| "无法固定托管网关的程序目录。")?;
-    let process = GatewayProcess::spawn(root, &data)
-        .map_err(|_| "无法启动 Prism Python 网关。请检查虚拟环境。")?;
+    let python = choice.python().ok_or("找不到 Prism Python。")?;
+    let _runtime = pin_directory(python.parent().ok_or("找不到 Prism Python。")?)
+        .map_err(|_| "无法固定 Prism Python 目录。")?;
+    if !plain_path(&python, false) || !plain_path(&root.join("prism_gateway.py"), false) {
+        return Err("Prism Python 或网关入口不是安全的本机文件。");
+    }
+    let process = GatewayProcess::spawn(&python, root, &data, choice.mode == ProgramMode::Bundled)
+        .map_err(|_| "无法启动 Prism Python 网关。")?;
     let deadline = Instant::now() + Duration::from_secs(35);
     let outcome = loop {
         if closing.load(Ordering::Acquire) {
@@ -512,10 +573,69 @@ mod tests {
         save_root(&config, second.clone()).unwrap();
         assert!(save_root(&config, directory.clone()).is_err());
         assert_eq!(saved_root(&config).unwrap(), second);
-        assert!(with_logs_dir(&second, &second, |_| panic!("missing directory")).is_none());
+        assert!(with_logs_dir(&second, |_| panic!("missing directory")).is_none());
         fs::create_dir(second.join("logs")).unwrap();
-        let selected = with_logs_dir(&second, &second, Path::to_path_buf).unwrap();
+        let selected = with_logs_dir(&second, Path::to_path_buf).unwrap();
         assert_eq!(selected, second.join("logs"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn discovery_prefers_explicit_then_saved_then_complete_bundle() {
+        let directory = env::temp_dir().join(format!("prism-discovery-{}", std::process::id()));
+        let resources = directory.join("resources");
+        let config = directory.join("app-data/desktop-config.json");
+        let dev = directory.join("project");
+        let files = [
+            "app/prism_gateway.py",
+            "app/providers.json",
+            "app/prices.json",
+            "app/web/dist/index.html",
+            "runtime/python.exe",
+            "runtime/python312.dll",
+            "runtime/Lib/os.py",
+        ];
+        for relative in files {
+            let file = resources.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"test").unwrap();
+        }
+        for relative in [
+            "prism_gateway.py",
+            r".venv\Scripts\python.exe",
+            "web/dist/index.html",
+        ] {
+            let file = dev.join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"test").unwrap();
+        }
+
+        let bundled = discover_root(&config, &resources, None, Some(&dev.join("prism.exe")));
+        assert_eq!(bundled.mode, ProgramMode::Bundled);
+        assert_eq!(bundled.python(), Some(resources.join("runtime/python.exe")));
+        assert_eq!(
+            bundled.data_dir(&config),
+            config.parent().map(Path::to_path_buf)
+        );
+        assert!(bundled
+            .data_dir(&resources.join("data/desktop-config.json"))
+            .is_none());
+        save_root(&config, dev.clone()).unwrap();
+        assert_eq!(
+            discover_root(&config, &resources, None, None).mode,
+            ProgramMode::SavedProject
+        );
+        assert_eq!(
+            discover_root(&config, &resources, Some(dev.clone()), None).mode,
+            ProgramMode::Project
+        );
+        assert!(
+            discover_root(&config, &resources, Some(directory.join("missing")), None)
+                .path
+                .is_none()
+        );
+        fs::remove_file(resources.join("runtime/python.exe")).unwrap();
+        assert!(!usable_bundle(&resources));
         fs::remove_dir_all(directory).unwrap();
     }
 

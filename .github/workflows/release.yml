@@ -1,0 +1,91 @@
+name: Windows desktop release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
+            throw "The Git tag must match v$version"
+          }
+      - name: Build web console
+        shell: pwsh
+        run: |
+          npm.cmd --prefix frontend ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix frontend run build
+          exit $LASTEXITCODE
+      - name: Assemble and test standalone runtime
+        run: python -I -B tools/bundle_runtime.py
+      - name: Build NSIS installer
+        shell: pwsh
+        run: npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
+      - name: Check and stage release files
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $installer = "Prism_${version}_x64-setup.exe"
+          $release = 'src-tauri/target/release'
+          $artifacts = Join-Path $env:RUNNER_TEMP 'prism-windows-x64'
+          New-Item -ItemType Directory -Path $artifacts | Out-Null
+          $sources = @(
+            (Join-Path $release "bundle/nsis/$installer"),
+            (Join-Path $release 'prism-desktop.exe')
+          )
+          $sums = foreach ($source in $sources) {
+            $file = Get-Item -LiteralPath $source
+            if ($file.Length -eq 0) { throw "Empty build output: $source" }
+            Copy-Item -LiteralPath $file.FullName -Destination $artifacts
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            Write-Host "$($file.Name): $($file.Length) bytes, SHA-256 $hash"
+            "$hash  $($file.Name)"
+          }
+          $sums | Set-Content -Encoding ascii (Join-Path $artifacts 'SHA256SUMS.txt')
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-windows-x64
+          path: ${{ runner.temp }}/prism-windows-x64/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prism-windows-x64
+          path: artifacts
+      - name: Verify checksums and publish tagged build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        working-directory: artifacts
+        run: |
+          sha256sum --check SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes ./*.exe SHA256SUMS.txt
