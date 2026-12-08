@@ -35,6 +35,10 @@ def client(tmp_path, monkeypatch):
     providers = tmp_path / "providers.json"
     shutil.copyfile(Path(vp.__file__).with_name("providers.json"), providers)
     monkeypatch.setattr(vp.compat, "CONFIG_FILE", str(providers))
+    env = tmp_path / ".env"
+    monkeypatch.setenv("ENV_FILE", str(env))
+    monkeypatch.setattr(vp.compat, "ENV_FILE", str(env))
+    monkeypatch.delenv("COLAB_IMAGE_API_KEY", raising=False)
     prices = tmp_path / "prices.json"
     prices.write_text(
         json.dumps({"_note": "test note", "_fx": {"CNY": 7}}), encoding="utf-8"
@@ -63,6 +67,9 @@ def test_dashboard_inventory_and_persistent_switch(client, monkeypatch):
         "models": [IMAGE],
         "upstream_models": ["qwen-image-2.1"],
         "configured": True,
+        "api_key_env": "COLAB_IMAGE_API_KEY",
+        "key_configured": False,
+        "key_required": False,
         "enabled": True,
         "kind": "image",
     }
@@ -345,3 +352,194 @@ def test_short_and_qualified_model_names_share_price(client, monkeypatch):
     today = client.get("/stats").json()["global_today"]
     assert today["by_model"] == {model: 2}
     assert today["cost"] == 0.002
+
+
+KEY_ROUTE = SETTINGS + "/deepseek/key"
+KEY_NAME = "DEEPSEEK_API_KEY"
+FIXTURE_KEY = r"fixture' \ " + chr(36) + "{UNEXPANDED} # stable"
+
+
+def test_provider_key_save_clear_and_no_echo(client, monkeypatch, caplog):
+    monkeypatch.setenv(KEY_NAME, "fixture-old")
+    path = Path(vp.compat.ENV_FILE)
+    path.write_text(
+        "OTHER_SETTING='two\nlines'\nexport DEEPSEEK_API_KEY=fixture-old\n# keep\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(vp, "PROXY_API_KEY", "fixture-gateway")
+    headers = {**ORIGIN, "Authorization": "Bearer fixture-gateway"}
+    response = client.put(
+        KEY_ROUTE, json={"api_key": " " + FIXTURE_KEY + " "}, headers=headers
+    )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert path.read_text(encoding="utf-8").startswith(
+        "OTHER_SETTING='two\nlines'\n# keep\n"
+    )
+    assert vp.os.environ[KEY_NAME] == FIXTURE_KEY
+    cfg = vp.compat.load_providers()["deepseek"]
+    assert vp.compat._headers(cfg)["Authorization"] == "Bearer " + FIXTURE_KEY
+    inventory = client.get(SETTINGS)
+    provider = next(
+        item for item in inventory.json()["providers"] if item["name"] == "deepseek"
+    )
+    assert provider["configured"] and provider["key_configured"]
+    assert provider["api_key_env"] == KEY_NAME
+    for secret in (
+        FIXTURE_KEY,
+        FIXTURE_KEY[:6] + "'",
+        "fixture-old",
+        "fixture-gateway",
+    ):
+        assert secret not in inventory.text + response.text + caplog.text
+    if vp.os.name != "nt":
+        assert path.stat().st_mode & 0o777 == 0o600
+
+    response = client.delete(KEY_ROUTE, headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert vp.compat._api_key(cfg) == ""
+    assert KEY_NAME not in vp.os.environ
+    assert KEY_NAME not in path.read_text(encoding="utf-8")
+    provider = next(
+        item
+        for item in client.get(SETTINGS).json()["providers"]
+        if item["name"] == "deepseek"
+    )
+    assert not provider["configured"] and not provider["key_configured"]
+
+
+@pytest.mark.parametrize(
+    "payload, code",
+    [
+        ({"api_key": "fixture-input\nAPP_SECRET=value"}, 400),
+        ({"api_key": "fixture-input\u0000"}, 400),
+        ({"api_key": "fixture-input\u0085"}, 400),
+        ({"api_key": "fixture-input\u2028"}, 400),
+        ({"api_key": "fixture-input", "name": "PATH"}, 400),
+        ({"api_key": ["fixture-input"]}, 400),
+        ({"api_key": "fixture-input" * 8192}, 413),
+    ],
+)
+def test_key_payload_is_bounded_and_validation_never_echoes(
+    client, caplog, payload, code
+):
+    response = client.put(KEY_ROUTE, headers=ORIGIN, json=payload)
+    assert response.status_code == code
+    assert "fixture-input" not in response.text + caplog.text
+    assert not Path(vp.compat.ENV_FILE).exists()
+
+
+@pytest.mark.parametrize(
+    "variable",
+    [
+        "PATH",
+        "LD_PRELOAD",
+        "PROXY_API_KEY",
+        "PRISM_OTHER_KEY",
+        "PYTHON_CONFIG_KEY",
+        "PATH_SECRET",
+    ],
+)
+def test_key_storage_rejects_unsafe_declared_variables(client, variable):
+    path = Path(vp.compat.CONFIG_FILE)
+    catalog = json.loads(path.read_text(encoding="utf-8"))
+    catalog["deepseek"]["api_key_env"] = variable
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    assert (
+        client.put(
+            KEY_ROUTE, headers=ORIGIN, json={"api_key": "fixture-input"}
+        ).status_code
+        == 400
+    )
+    assert client.delete(KEY_ROUTE, headers=ORIGIN).status_code == 400
+    assert not Path(vp.compat.ENV_FILE).exists()
+
+
+def test_key_mutation_checks_peer_origin_and_gateway_bearer(client, monkeypatch):
+    monkeypatch.setattr(vp, "PROXY_API_KEY", "fixture-gateway")
+    for method in ("PUT", "DELETE"):
+        data = {"json": {"api_key": "fixture-input"}} if method == "PUT" else {}
+        assert (
+            client.request(
+                method,
+                KEY_ROUTE,
+                headers={"Authorization": "Bearer fixture-gateway"},
+                **data,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.request(
+                method,
+                KEY_ROUTE,
+                headers={**ORIGIN, "Authorization": "Bearer wrong"},
+                **data,
+            ).status_code
+            == 401
+        )
+        assert (
+            client.request(
+                method,
+                KEY_ROUTE,
+                headers={
+                    "Origin": "https://foreign.invalid",
+                    "Authorization": "Bearer fixture-gateway",
+                },
+                **data,
+            ).status_code
+            == 403
+        )
+        with _local_client("203.0.113.9") as remote:
+            assert (
+                remote.request(
+                    method,
+                    KEY_ROUTE,
+                    headers={**ORIGIN, "Authorization": "Bearer fixture-gateway"},
+                    **data,
+                ).status_code
+                == 403
+            )
+    assert not Path(vp.compat.ENV_FILE).exists()
+
+
+def test_failed_atomic_replacement_preserves_disk_and_process_state(
+    client, monkeypatch, caplog
+):
+    import local_settings
+
+    monkeypatch.setenv(KEY_NAME, "fixture-old")
+    path = Path(vp.compat.ENV_FILE)
+    previous = b"DEEPSEEK_API_KEY=fixture-old\n"
+    path.write_bytes(previous)
+    replace = local_settings.os.replace
+
+    def fail_replace(source, destination, *args, **kwargs):
+        if Path(source).name.startswith(".prism-env-"):
+            raise OSError("fixture-error-detail")
+        return replace(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(local_settings.os, "replace", fail_replace)
+    response = client.put(KEY_ROUTE, headers=ORIGIN, json={"api_key": "fixture-input"})
+    assert response.status_code == 503
+    assert "fixture-input" not in response.text + caplog.text
+    assert "fixture-error-detail" not in response.text + caplog.text
+    assert path.read_bytes() == previous
+    assert vp.os.environ[KEY_NAME] == "fixture-old"
+    assert not list(path.parent.glob(".prism-env-*"))
+
+
+def test_aistudio_initialization_and_upstream_errors_do_not_echo_keys(
+    monkeypatch, caplog
+):
+    from unittest.mock import Mock
+
+    monkeypatch.setenv("GOOGLE_AI_STUDIO_KEY", "synthetic-test-credential")
+    monkeypatch.setattr(vp.genai, "Client", Mock())
+    monkeypatch.setattr(vp, "_ai_client", None)
+    monkeypatch.setattr(vp, "_ai_client_key", "")
+    vp.get_aistudio_client()
+    failure = RuntimeError("429 RESOURCE_EXHAUSTED synthetic-test-credential synthe...")
+    text = vp._upstream_msg(failure, "aistudio/gemini-fixture")
+    assert "配额" in text
+    assert "synthe" not in text + caplog.text

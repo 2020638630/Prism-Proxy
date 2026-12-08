@@ -2272,6 +2272,16 @@ html[data-contrast="high"] .md-pre :is(.hljs-comment, .hljs-string) { font-style
 .gateway-key-link { text-decoration: underline; text-underline-offset: 3px; font-weight: 600; }
 
 /* Page-specific controls */
+.provider-onboarding {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+}
+.channel-foot > .actions { justify-content: flex-end; gap: 4px; }
+.channel-foot > .actions > button { padding-inline: 7px; }
 .stats-period { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .status-indicator { border-radius: var(--radius-pill); }
 .studio-module { gap: 12px; }

@@ -46,15 +46,22 @@ import sys
 import threading
 from ctypes import wintypes
 import dotenv
-# Isolation removes the current directory from sys.path. Add only the fixed, checked project root.
-sys.path.insert(0, os.getcwd())
+# Isolation removes the current directory from sys.path. Add only the fixed, checked program directory.
+program = os.environ['PRISM_APP_DIR']
+data = os.environ['PRISM_DATA_DIR']
+sys.path.insert(0, program)
 read_env = dotenv.load_dotenv
 def load_desktop_env(*args, **kwargs):
     if not args and not kwargs.get('dotenv_path') and not kwargs.get('stream'):
-        kwargs['dotenv_path'] = '.env'
+        selected = os.path.join(data, '.env')
+        kwargs['dotenv_path'] = os.environ.get('ENV_FILE') or (
+            selected if os.path.lexists(selected) else os.path.join(program, '.env')
+        )
     try:
         return read_env(*args, **kwargs)
     finally:
+        os.environ['PRISM_APP_DIR'] = program
+        os.environ['PRISM_DATA_DIR'] = data
         os.environ['PROXY_HOST'] = '127.0.0.1'
         os.environ['PROXY_PORT'] = '4000'
 dotenv.load_dotenv = load_desktop_env
@@ -73,7 +80,7 @@ def wait_for_stop():
     if result == 0:
         signal.raise_signal(signal.SIGINT)
 threading.Thread(target=wait_for_stop, daemon=True).start()
-runpy.run_path('prism_gateway.py', run_name='__main__')
+runpy.run_path(os.path.join(program, 'prism_gateway.py'), run_name='__main__')
 "#;
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
@@ -133,11 +140,11 @@ pub(crate) struct GatewayProcess {
 }
 
 impl GatewayProcess {
-    pub(crate) fn spawn(root: &Path) -> io::Result<Self> {
-        Self::spawn_python(&root.join(r".venv\Scripts\python.exe"), root)
+    pub(crate) fn spawn(root: &Path, data: &Path) -> io::Result<Self> {
+        Self::spawn_python(&root.join(r".venv\Scripts\python.exe"), root, data)
     }
 
-    fn spawn_python(python: &Path, root: &Path) -> io::Result<Self> {
+    fn spawn_python(python: &Path, root: &Path, data: &Path) -> io::Result<Self> {
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
@@ -145,12 +152,21 @@ impl GatewayProcess {
         let stop_name = format!(r"Local\Prism.Stop.{}.{stamp}", std::process::id());
         let mut command = OsString::from("\"");
         command.push(python.as_os_str());
-        command.push(format!("\" -I -u -c \"{PYTHON}\" \"{stop_name}\""));
+        command.push(format!("\" -I -B -u -c \"{PYTHON}\" \"{stop_name}\""));
         let mut command = wide(command);
         let python = wide(python);
         let cwd = wide(root);
         let event_name = wide(stop_name);
-        let environment = child_environment(env::vars_os());
+        let overrides = [("PRISM_APP_DIR", root), ("PRISM_DATA_DIR", data)];
+        let environment = child_environment(
+            env::vars_os()
+                .filter(|(key, _)| {
+                    !overrides
+                        .iter()
+                        .any(|(name, _)| key.eq_ignore_ascii_case(name))
+                })
+                .chain(overrides.map(|(name, path)| (name.into(), path.as_os_str().into()))),
+        );
 
         // Start suspended so the Python venv launcher cannot create children
         // before it belongs to the kill-on-close job.
@@ -356,6 +372,14 @@ mod tests {
         let python = std::env::var_os("PRISM_DESKTOP_TEST_PYTHON").expect("test Python path");
         let root = std::env::temp_dir().join(format!("prism-job-test-{}", std::process::id()));
         fs::create_dir(&root).expect("create a private synthetic gateway directory");
+        let data = root.join("user-data");
+        fs::create_dir(&data).unwrap();
+        fs::write(root.join(".env"), "PRISM_TEST_SENTINEL=legacy\n").unwrap();
+        fs::write(
+            data.join(".env"),
+            "PRISM_TEST_SENTINEL=separate\nPROXY_PORT=4100\n",
+        )
+        .unwrap();
         fs::write(
             root.join("prism_gateway.py"),
             r#"
@@ -365,7 +389,13 @@ import subprocess
 import sys
 import time
 import os
-assert sys.flags.isolated == 1
+from dotenv import load_dotenv
+assert Path(os.environ['PRISM_APP_DIR']) == Path.cwd()
+assert Path(os.environ['PRISM_DATA_DIR']) == Path.cwd() / 'user-data'
+load_dotenv(override=True)
+assert os.environ.get('PRISM_TEST_SENTINEL') == 'separate'
+assert os.environ.get('PROXY_PORT') == '4000'
+assert sys.flags.isolated == 1 and sys.dont_write_bytecode
 assert not {'PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV', 'CONDA_PREFIX', 'PIP_PREFIX'}.intersection(os.environ)
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(40)'])
 stopping = False
@@ -384,7 +414,7 @@ finally:
 "#,
         )
         .unwrap();
-        let process = GatewayProcess::spawn_python(Path::new(&python), &root).unwrap();
+        let process = GatewayProcess::spawn_python(Path::new(&python), &root, &data).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         let child_pid: u32 = loop {
             if let Some(pid) = fs::read_to_string(root.join("started"))

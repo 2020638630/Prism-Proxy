@@ -16,6 +16,7 @@ import base64
 from contextlib import asynccontextmanager
 from difflib import get_close_matches
 import itertools
+from hmac import compare_digest
 from html import escape as html_escape
 import json
 import logging
@@ -29,14 +30,24 @@ import subprocess
 import threading
 import time
 import uuid
+from unicodedata import category
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from dotenv import load_dotenv
+import app_paths
+from local_settings import (
+    BudgetSettings,
+    ModelListSettings,
+    ModelPriceSettings,
+    editable_key_name,
+    load_local_environment,
+    write_provider_key,
+)
 
-# 必须早于读取环境变量，且 override=True 让 .env 覆盖 shell 里的空值
-load_dotenv(override=True)
+# Load local settings before modules capture their startup paths.
+load_local_environment()
+app_paths.ensure_user_files()
 
 import anyio
 import httpx
@@ -56,7 +67,6 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
-from local_settings import BudgetSettings, ModelListSettings, ModelPriceSettings
 from agent_sessions import SESSIONS
 import agent_tools
 from local_paths import is_plain_directory, is_plain_file, pin_directory
@@ -76,6 +86,7 @@ from provider_control import (
     StudioShareRuntime,
     UpstreamStreamError,
     configured_backup_key_count,
+    backup_key_names,
     chat_attempts,
     colab_health,
     configured_script,
@@ -123,7 +134,7 @@ for _stream in (sys.stdout, sys.stderr):
 # --------------------------------------------------------------------------
 # 日志：控制台 + 按大小切分的文件日志（本机磁盘有限，默认封顶 30MB）
 # --------------------------------------------------------------------------
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+LOG_DIR = str(app_paths.logs_dir())
 
 
 def _num_env(key: str, default: float) -> float:
@@ -173,9 +184,7 @@ def setup_logging() -> str:
 log = logging.getLogger("prism")
 LOG_FILE = setup_logging()
 
-USAGE = Usage(
-    budget_file=Path(__file__).resolve().parent / "data" / "budget-settings.json"
-)
+USAGE = Usage(budget_file=app_paths.budget_settings_file())
 START_TS = time.time()
 USAGE.touch_alive(force=True)  # 启动即落一次心跳，区分「没运行」与「0 调用」
 
@@ -250,9 +259,7 @@ def _sig_capacity() -> int:
 
 _SIG_CACHE_MAX = _sig_capacity()
 _SIG_LOCK = threading.RLock()
-_SIG_FILE = os.getenv("SIG_CACHE_FILE") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "data", "sig-cache.jsonl"
-)
+_SIG_FILE = str(app_paths.sig_cache_file())
 _sig_writes = 0
 
 
@@ -403,7 +410,7 @@ async def _lifespan(_app: FastAPI):
         await run_in_threadpool(COLAB_RUNTIME.shutdown)
 
 
-WEB_ROOT = Path(__file__).resolve().parent / "web"
+WEB_ROOT = app_paths.app_dir() / "web"
 app = FastAPI(title="Prism", version="1.0.0", lifespan=_lifespan)
 if (WEB_ROOT / "dist" / "assets").is_dir():
     app.mount(
@@ -411,9 +418,7 @@ if (WEB_ROOT / "dist" / "assets").is_dir():
         StaticFiles(directory=WEB_ROOT / "dist" / "assets"),
         name="console-assets",
     )
-PROVIDER_SWITCHES = ProviderSwitches(
-    Path(__file__).resolve().parent / "data" / "provider-switches.json"
-)
+PROVIDER_SWITCHES = ProviderSwitches(app_paths.provider_switches_file())
 
 
 def _bundled_colab_script(variable: str, filename: str) -> Path | None:
@@ -497,7 +502,7 @@ _ai_client_key: str = ""
 def get_aistudio_client() -> genai.Client:
     """AI Studio（Gemini 官方接口）客户端：api_key 鉴权，不用服务账号。"""
     global _ai_client, _ai_client_key
-    load_dotenv(override=True)
+    load_local_environment()
     key = (os.getenv("GOOGLE_AI_STUDIO_KEY") or "").strip()
     if not key:
         raise RuntimeError(
@@ -507,7 +512,7 @@ def get_aistudio_client() -> genai.Client:
         return _ai_client
     _ai_client = genai.Client(api_key=key)
     _ai_client_key = key
-    log.info("AI Studio client 已初始化 (api_key=%s...)", key[:6])
+    log.info("AI Studio client 已初始化")
     return _ai_client
 
 
@@ -516,7 +521,7 @@ def get_client() -> genai.Client:
     global _client, _client_sig
 
     # 每次请求前重读 .env：填 Key / 换 Key 后都无需重启服务
-    load_dotenv(override=True)
+    load_local_environment()
     mode, key, project, location = _auth_mode()
 
     if mode == "service_account":
@@ -552,8 +557,7 @@ def get_client() -> genai.Client:
     else:
         if not key:
             raise RuntimeError(
-                "GEMINI_API_KEY 为空：请在 %s\\.env 中填入 Key（AIza... 或 AQ... 开头）后重启服务"
-                % os.path.dirname(os.path.abspath(__file__))
+                "GEMINI_API_KEY 为空：请在本地 .env 或模型与服务中配置密钥。"
             )
         kwargs = {"vertexai": True, "api_key": key}
         if project and location:
@@ -1544,7 +1548,7 @@ def _generate(
                 wait,
                 i + 1,
                 attempts,
-                str(exc)[:80],
+                type(exc).__name__,
             )
             time.sleep(wait)
     raise RuntimeError("unreachable")
@@ -1578,7 +1582,7 @@ def _open_stream(
                 wait,
                 i + 1,
                 attempts,
-                str(exc)[:80],
+                type(exc).__name__,
             )
             time.sleep(wait)
     raise RuntimeError("unreachable")
@@ -1709,12 +1713,26 @@ def _budget_response(exc: BudgetExceeded) -> JSONResponse:
     )
 
 
+def _hide_sdk_credentials(text: str) -> str:
+    _, vertex_key, _, _ = _auth_mode()
+    for key in (_ai_client_key, vertex_key):
+        if key:
+            text = text.replace(key, "[密钥已省略]")
+            if len(key) >= 6:
+                text = text.replace(key[:6], "[密钥已省略]")
+    return text
+
+
 def _upstream_msg(exc: Exception, model: str) -> str:
     """把 SDK 异常翻译成对客户端有用的提示。"""
     if isinstance(exc, UpstreamUnreachable):
-        return "[网络不可达] %s" % exc
-    text = "%s: %s" % (type(exc).__name__, exc)
+        return "[网络不可达] " + _hide_sdk_credentials(str(exc))
     s = str(exc)
+    text = (
+        type(exc).__name__ + "：AI Studio 上游请求失败。"
+        if model.startswith("aistudio/")
+        else _hide_sdk_credentials(f"{type(exc).__name__}: {s}")
+    )
     if isinstance(exc, _NET_ERRORS) or any(k in s.lower() for k in _NO_RETRY_MARKERS):
         text += (
             " | 提示：本机到 Google 的连接不通或被打断（Clash/VPN 未开、节点失效、"
@@ -2476,7 +2494,7 @@ def _browse_workspace_directory(selection: str | None = None) -> dict:
 
     shortcuts: list[dict[str, str]] = []
     seen_shortcuts: set[Path] = set()
-    default_dir = Path(__file__).resolve().parent.parent
+    default_dir = app_paths.default_workspace_dir()
     candidates = [
         ("当前项目上级", default_dir),
         ("用户目录", Path.home()),
@@ -2978,6 +2996,27 @@ def gemini_reasoning_levels(model: str) -> tuple[str, ...]:
     return ("low", "high") if model.startswith(("gemini-3", "gemini-4")) else ()
 
 
+def _provider_availability(name: str, cfg: dict) -> dict:
+    key_env = cfg.get("api_key_env")
+    managed = editable_key_name(key_env)
+    has_primary = bool(compat._env_value(key_env)) if managed else False
+    primary_available = bool(compat._api_key(cfg))
+    supports_backups = name != "aistudio" and cfg.get("image_generation") is not True
+    has_backup = supports_backups and any(
+        compat._env_value(variable) for variable in backup_key_names(cfg)
+    )
+    requires_key = name != "colab-image" and bool(
+        key_env or cfg.get("api_key") or (supports_backups and backup_key_names(cfg))
+    )
+    return {
+        "configured": bool((cfg.get("base_url") or "").strip())
+        and (primary_available or has_backup or not requires_key),
+        "api_key_env": managed,
+        "key_configured": has_primary,
+        "key_required": requires_key,
+    }
+
+
 @app.get("/local/provider-settings")
 def provider_settings(request: Request):
     if not _can_manage_providers(request):
@@ -3000,7 +3039,7 @@ def provider_settings(request: Request):
                     "name": name,
                     "models": [f"{name}/{m}" for m in cfg.get("models") or []],
                     "upstream_models": cfg.get("models") or [],
-                    "configured": bool((cfg.get("base_url") or "").strip()),
+                    **_provider_availability(name, cfg),
                     "enabled": name not in disabled,
                     "kind": "image" if cfg.get("image_generation") is True else "chat",
                     **(
@@ -3078,6 +3117,73 @@ def set_provider_models(name: str, req: ModelListSettings, request: Request):
     except (OSError, ValueError):
         return _err("模型列表保存失败，请检查 providers.json", 503)
     return {"name": name}
+
+
+def _provider_key_access(request: Request) -> JSONResponse | None:
+    if not _can_manage_providers(request):
+        return _err("密钥配置仅限本机同源访问", 403, "permission_error")
+    if PROXY_API_KEY:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not compare_digest(
+            token.encode("latin-1"), PROXY_API_KEY.encode("utf-8")
+        ):
+            return ProxyAccessMiddleware.error(401, "需要有效的网关 Bearer 凭据。")
+    return None
+
+
+def _change_provider_key(name: str, value: str | None):
+    cfg = compat.load_providers().get(name) if compat else None
+    if not cfg:
+        return _err("通道不存在", 404)
+    if _vertex_provider_disabled(name, cfg):
+        return _vertex_disabled_error()
+    variable = editable_key_name(cfg.get("api_key_env"))
+    if variable is None:
+        return _err(
+            "该通道没有可从控制台管理的密钥变量。", 400, "invalid_request_error"
+        )
+    try:
+        write_provider_key(app_paths.env_file(), variable, value)
+    except (OSError, ValueError):
+        return _err("无法保存密钥配置，请检查本地数据目录权限。", 503)
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.put("/local/provider-settings/{name}/key")
+async def put_provider_key(name: str, request: Request):
+    if (rejection := _provider_key_access(request)) is not None:
+        return rejection
+    raw = bytearray()
+    try:
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 8192:
+                return _err("密钥请求超过 8 KiB。", 413, "invalid_request_error")
+            raw.extend(chunk)
+        payload = json.loads(raw)
+        value = (
+            payload.get("api_key")
+            if isinstance(payload, dict) and len(payload) == 1
+            else None
+        )
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > 4096
+            or any(category(char) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for char in value)
+        ):
+            raise ValueError
+    except (ValueError, RecursionError, ClientDisconnect):
+        return _err(
+            "请输入有效密钥，且不得包含换行或控制字符。", 400, "invalid_request_error"
+        )
+    return await run_in_threadpool(_change_provider_key, name, value.strip())
+
+
+@app.delete("/local/provider-settings/{name}/key")
+def delete_provider_key(name: str, request: Request):
+    if (rejection := _provider_key_access(request)) is not None:
+        return rejection
+    return _change_provider_key(name, None)
 
 
 @app.get("/local/budget-settings")
@@ -3708,7 +3814,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                 observation.finish(True)
                 return JSONResponse(payload)
             except Exception as exc:
-                log.exception("非流式调用失败")
+                log.warning("非流式调用失败: %s", type(exc).__name__)
                 observation.finish(False, "upstream_error:" + type(exc).__name__)
                 return _err(_upstream_msg(exc, model), 502, "upstream_error")
 
@@ -3734,7 +3840,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                 _open_stream, client, api_model, contents, config, observation
             )
         except Exception as exc:
-            log.exception("流式建流失败")
+            log.warning("流式建流失败: %s", type(exc).__name__)
             observation.finish(False, "upstream_error:" + type(exc).__name__)
             return _err(_upstream_msg(exc, model), 502, "upstream_error")
 
@@ -3926,7 +4032,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                 observation.tools = len(pending_calls)
                 observation.finish(True)
             except Exception as exc:
-                log.exception("流式调用失败")
+                log.warning("流式调用失败: %s", type(exc).__name__)
                 observation.finish(False, "upstream_error:" + type(exc).__name__)
                 yield sse(
                     {

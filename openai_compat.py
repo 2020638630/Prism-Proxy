@@ -21,18 +21,13 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from urllib.parse import quote, urlparse
 
 import httpx
-from dotenv import dotenv_values
-from local_settings import write_json_atomic
+from app_paths import env_file, legacy_env_file, providers_file
+from local_settings import provider_environment, write_json_atomic
 
 log = logging.getLogger("openai-compat")
 
-CONFIG_FILE = os.getenv("PROVIDERS_FILE") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "providers.json"
-)
-
-ENV_FILE = os.getenv("ENV_FILE") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), ".env"
-)
+CONFIG_FILE = str(providers_file())
+ENV_FILE = str(env_file())
 _PROVIDER_WRITE_LOCK = threading.Lock()
 
 # 透传给上游的字段白名单（其余字段丢弃，避免上游报 unknown field）
@@ -136,7 +131,7 @@ def resolve(
 # --------------------------------------------------------------------------
 # 请求构造
 # --------------------------------------------------------------------------
-_ENV_CACHE: Dict[str, Any] = {"path": "", "mtime": -1.0, "values": {}}
+_ENV_CACHE: Dict[str, Any] = {"stamp": None, "values": {}}
 
 
 def _env_file_values() -> Dict[str, str]:
@@ -145,20 +140,23 @@ def _env_file_values() -> Dict[str, str]:
     不能直接用 load_dotenv(override=True) —— 它会把整个 .env 灌进 os.environ，
     测试和子进程会跟着被污染。这里只取值，不改进程环境。
     """
-    path = ENV_FILE
+    path = Path(ENV_FILE).absolute()
+    source = path
     try:
-        mtime = os.path.getmtime(path)
-    except OSError:
-        return {}
-    if _ENV_CACHE["path"] != path or _ENV_CACHE["mtime"] != mtime:
         try:
-            values = dotenv_values(path) or {}
-        except Exception:  # 文件写坏时不要影响请求
-            return {}
-        _ENV_CACHE["path"] = path
-        _ENV_CACHE["mtime"] = mtime
-        _ENV_CACHE["values"] = {k: (v or "") for k, v in values.items()}
-    return _ENV_CACHE["values"]
+            info = source.stat()
+        except FileNotFoundError:
+            source = legacy_env_file(path)
+            info = source.stat()
+        stamp = (source, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        if _ENV_CACHE["stamp"] != stamp:
+            values = provider_environment(path)
+            _ENV_CACHE.update(
+                stamp=stamp, values={k: (v or "") for k, v in values.items()}
+            )
+        return _ENV_CACHE["values"]
+    except (OSError, ValueError):
+        return {}
 
 
 def _api_key(cfg: Dict[str, Any]) -> str:

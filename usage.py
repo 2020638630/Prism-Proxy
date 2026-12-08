@@ -25,15 +25,14 @@ from typing import Any, Dict, List, Optional
 
 from pydantic import ValidationError
 
+import app_paths
 from local_settings import BudgetSettings, ModelPriceSettings, write_json_atomic
 from session_admission import SessionAdmissions, SessionIdentity
 from usage_stats import SESSION_REF_RE, StatsBucket, record_time, session_reference
 
 log = logging.getLogger("usage")
 
-DEFAULT_DIR = os.getenv("USAGE_DIR") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "data", "usage"
-)
+DEFAULT_DIR = str(app_paths.usage_dir())
 
 
 def _int_env(key: str, default: int) -> int:
@@ -66,9 +65,7 @@ def _today() -> str:
 # 价格表（用于估算费用和金额限额）
 # --------------------------------------------------------------------------
 def _price_path() -> str:
-    return os.getenv("PRICES_FILE") or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "prices.json"
-    )
+    return str(app_paths.prices_file())
 
 
 def _read_price_file_raw() -> Dict[str, Any]:

@@ -92,6 +92,22 @@ export function modelColor(modelId: string): string {
   return 'var(--model-ollama)'
 }
 
+export interface ProviderKeyState {
+  api_key_env?: string | null
+  key_configured?: boolean
+  key_required?: boolean
+}
+
+export async function updateProviderKey(name: string, gatewayKey: string, value?: string) {
+  const token = gatewayKey.trim()
+  return api<{ ok: boolean }>('/local/provider-settings/' + encodeURIComponent(name) + '/key', {
+    method: value === undefined ? 'DELETE' : 'PUT',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    ...(value === undefined ? {} : { body: JSON.stringify({ api_key: value }) }),
+  })
+}
+
 export class APIError extends Error {
   constructor(message: string, public status: number) {
     super(message)

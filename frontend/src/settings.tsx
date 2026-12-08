@@ -2,12 +2,12 @@ import * as Switch from '@radix-ui/react-switch'
 import * as Tabs from '@radix-ui/react-tabs'
 import { Activity, Box, Check, ChevronRight, Cloud, Copy, ImageIcon, MessageSquare, Plus, RefreshCw, Search } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { api, compact, dollars, message, number, put } from './api'
+import { APIError, api, compact, dollars, message, number, put, updateProviderKey, type ProviderKeyState } from './api'
 import { googleServices, nativeCatalog, providerLabel, type Inventory, type Provider } from './model-catalog'
-import { GatewayKey, ModelConnectionTest, useGatewayKey } from './model-controls'
+import { GatewayKey, GatewayKeyLink, ModelConnectionTest, useGatewayKey } from './model-controls'
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
-interface FailoverProvider extends Provider {
+interface FailoverProvider extends Provider, ProviderKeyState {
   backup_key_count?: number
   fallback_models?: string[]
 }
@@ -77,13 +77,60 @@ function EndpointStrip() {
   </section>
 }
 
-function Channels({ providers, nativeModels, setProviders, reload }: {
+function ProviderKeyEditor({ provider, reload, close, onNavigate }: {
+  provider: FailoverProvider; reload: () => Promise<void>; close: () => void; onNavigate: (path: string) => void
+}) {
+  const [gatewayKey] = useGatewayKey()
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState<{ text: string; ok?: boolean; unauthorized?: boolean }>()
+  async function save(value?: string) {
+    setBusy(true)
+    setStatus(undefined)
+    try {
+      await updateProviderKey(provider.name, gatewayKey, value)
+      await reload()
+      setStatus({ ok: true, text: value === undefined ? '已清除上游密钥' : '已保存上游密钥' })
+    } catch (error) {
+      const unauthorized = error instanceof APIError && error.status === 401
+      setStatus({ text: unauthorized ? '请先设置有效的网关鉴权 Key。' : '无法更新上游密钥，请检查本地配置后重试。', unauthorized })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <Sheet title={'上游 API Key · ' + providerLabel(provider.name).title}
+    description={provider.key_configured ? '已配置主密钥，可替换或清除。' : '尚未配置主密钥。'} onClose={() => { if (!busy) close() }}>
+    <form className="editor-form" onSubmit={event => {
+      event.preventDefault()
+      const form = event.currentTarget
+      const value = String(new FormData(form).get('api_key') ?? '')
+      form.reset()
+      if (value.trim()) void save(value)
+    }}>
+      <label className="field">新的上游 API Key
+        <input name="api_key" type="password" autoComplete="off" spellCheck={false} maxLength={4096} required disabled={busy} />
+      </label>
+      <div className="actions">
+        <button type="submit" className="btn-liquid-primary btn-sm" disabled={busy}>保存密钥</button>
+        <button type="button" className="btn-soft-glass btn-danger" disabled={busy || !provider.key_configured}
+          onClick={() => void save()}>清除密钥</button>
+      </div>
+      {status && <Notice tone={status.ok ? 'good' : 'bad'}>{status.text}
+        {status.unauthorized && <> <GatewayKeyLink onNavigate={path => { close(); onNavigate(path) }} /></>}
+      </Notice>}
+    </form>
+  </Sheet>
+}
+
+function Channels({ providers, nativeModels, setProviders, reload, onNavigate }: {
   providers: FailoverProvider[]; nativeModels: string[];
-  setProviders: (update: (current: Provider[]) => Provider[]) => void; reload: () => Promise<void>
+  setProviders: (update: (current: Provider[]) => Provider[]) => void; reload: () => Promise<void>;
+  onNavigate: (path: string) => void
 }) {
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [editor, setEditor] = useState<FailoverProvider>()
+  const [keyProvider, setKeyProvider] = useState<string>()
+  const editingKey = providers.find(provider => provider.name === keyProvider)
   const [googleOpen, setGoogleOpen] = useState(false)
   const [saving, setSaving] = useState('')
   const [list, setList] = useState('')
@@ -110,6 +157,11 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
     setEditor(provider)
     setList(provider.upstream_models.join('\n'))
     setEditError('')
+  }
+
+  function keyButton(provider: FailoverProvider) {
+    return provider.api_key_env && <button type="button" className="btn-ghost-glass"
+      onClick={() => setKeyProvider(provider.name)}>{provider.key_configured ? '管理密钥' : '配置密钥'}</button>
   }
 
   function providerSwitch(provider: Provider) {
@@ -189,13 +241,17 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
           <div className="actions"><Badge>{provider.kind === 'image' ? '生图' : '聊天'}</Badge><ProviderState provider={provider} /></div>
           <div className="channel-foot">
             <span className="tabular">{quantityForCount(provider.models.length)} 个模型</span>
-            <button className="btn-ghost-glass" type="button" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
+            <div className="actions">{keyButton(provider)}
+              <button className="btn-ghost-glass" type="button" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
+            </div>
           </div>
         </article>
       })}
     </div> : <div className="panel empty">没有匹配的平台或通道</div>}
 
-    {(editor || googleOpen) && <Sheet title={editor ? '管理模型 · ' + providerLabel(editor.name).title : 'Google 平台配置'}
+    {editingKey?.api_key_env ? <ProviderKeyEditor key={editingKey.name} provider={editingKey} reload={reload}
+      close={() => setKeyProvider(undefined)} onNavigate={onNavigate} /> :
+    (editor || googleOpen) && <Sheet title={editor ? '管理模型 · ' + providerLabel(editor.name).title : 'Google 平台配置'}
       description={editor ? '填写上游模型 ID，每行一个。保存后更新模型发现和路由。' : '各服务单独管理。'}
       onClose={() => { if (!saving) { setEditor(undefined); setGoogleOpen(false) } }}>
       {editor ? <form className="editor-form" onSubmit={event => { event.preventDefault(); void saveModels(editor) }}>
@@ -220,7 +276,9 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
           </div>
           <div className="channel-foot">
             <span className="tabular">{provider.models.length} 个模型</span>
-            <button type="button" className="btn-ghost-glass" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
+            <div className="actions">{keyButton(provider)}
+              <button type="button" className="btn-ghost-glass" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
+            </div>
           </div>
         </section>)}
         {nativeGroups.map(group => <details key={group.title} className="data-panel google-native">
@@ -505,11 +563,11 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
             <summary>网关鉴权 Key</summary>
             <div className="field">
               <GatewayKey value={gatewayKey} onChange={setGatewayKey} />
-              <p className="micro">仅用于当前标签页的本地网关鉴权，对话、生图和模型连通性测试共用。无需填写上游平台 Key。</p>
+              <p className="micro">仅用于当前标签页的本地网关鉴权，对话、生图、连通性测试及上游密钥管理共用。上游平台 Key 在对应通道单独配置。</p>
             </div>
           </details>
           {inventoryError && <Notice>{inventoryError}</Notice>}
-          {inventory ? <Channels providers={inventory.providers} nativeModels={inventory.native_models} reload={loadInventory}
+          {inventory ? <Channels providers={inventory.providers} nativeModels={inventory.native_models} reload={loadInventory} onNavigate={onNavigate}
             setProviders={update => setInventory(current => current && { ...current, providers: update(current.providers) })} /> :
             !inventoryError && <div className="panel empty">正在读取通道…</div>}
         </Tabs.Content>

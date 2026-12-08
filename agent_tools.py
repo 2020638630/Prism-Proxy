@@ -22,6 +22,7 @@ from time import monotonic
 
 import anyio
 
+from app_paths import app_dir, sessions_dir
 from local_paths import is_plain_directory, is_plain_file, pin_directory
 from sanitizer import Sanitizer
 
@@ -109,7 +110,7 @@ _VERSION_COMMANDS = {
     "node --version": "node",
     "python --version": "python",
 }
-_JOURNAL_ROOT = Path(__file__).resolve().parent / "data" / "agent_sessions"
+_JOURNAL_ROOT = sessions_dir()
 
 
 @dataclass(frozen=True)
@@ -1540,9 +1541,7 @@ def _version_executable(prefix, root):
         if candidate.is_file() and not candidate.is_relative_to(workspace):
             return candidate
         # This project may run the proxy's trusted interpreter from its own workspace.
-        if candidate.is_file() and candidate.is_relative_to(
-            Path(__file__).resolve().parent / ".venv"
-        ):
+        if candidate.is_file() and candidate.is_relative_to(app_dir() / ".venv"):
             return candidate
     else:
         for entry in os.get_exec_path():

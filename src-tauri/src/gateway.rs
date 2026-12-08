@@ -241,6 +241,22 @@ struct DesktopConfig {
 pub(crate) struct RootChoice {
     pub(crate) path: Option<PathBuf>,
     pub(crate) source: &'static str,
+    use_app_data: bool,
+}
+
+impl RootChoice {
+    pub(crate) fn data_dir(&self, config: &Path) -> Option<PathBuf> {
+        let root = self.path.as_ref()?;
+        let data =
+            if let Some(value) = env::var_os("PRISM_DATA_DIR").filter(|value| !value.is_empty()) {
+                PathBuf::from(value)
+            } else if self.use_app_data {
+                config.parent()?.to_path_buf()
+            } else {
+                root.clone()
+            };
+        local_path(&data).then_some(data)
+    }
 }
 
 fn saved_root(config: &Path) -> Option<PathBuf> {
@@ -275,12 +291,14 @@ pub(crate) fn project_root(config: &Path) -> RootChoice {
                 "环境变量 PRISM_DESKTOP_ROOT 无效"
             },
             path: usable.then_some(path),
+            use_app_data: false,
         };
     }
     if let Some(path) = saved_root(config).filter(|path| usable_root(path)) {
         return RootChoice {
             path: Some(path),
             source: "桌面已保存目录",
+            use_app_data: true,
         };
     }
     let path = env::current_exe().ok().and_then(|exe| {
@@ -293,7 +311,11 @@ pub(crate) fn project_root(config: &Path) -> RootChoice {
     } else {
         "未配置可用目录"
     };
-    RootChoice { path, source }
+    RootChoice {
+        path,
+        source,
+        use_app_data: false,
+    }
 }
 
 pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
@@ -360,11 +382,15 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     result
 }
 
-pub(crate) fn with_logs_dir<T>(root: &Path, open: impl FnOnce(&Path) -> T) -> Option<T> {
+pub(crate) fn with_logs_dir<T>(
+    root: &Path,
+    data: &Path,
+    open: impl FnOnce(&Path) -> T,
+) -> Option<T> {
     if !usable_root(root) {
         return None;
     }
-    let path = root.join("logs");
+    let path = data.join("logs");
     let _pinned = pin_directory(&path).ok()?;
     Some(open(&path))
 }
@@ -404,11 +430,17 @@ pub(crate) fn start(
     if TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_ok() {
         return Err("无法确认端口 4000 的监听进程，请重新检测。");
     }
-    let root = project_root(config)
+    let choice = project_root(config);
+    let root = choice
         .path
+        .as_ref()
         .ok_or("找不到已构建控制台并安装 Python 依赖的 Prism 目录。请设置 PRISM_DESKTOP_ROOT。")?;
-    let process =
-        GatewayProcess::spawn(&root).map_err(|_| "无法启动 Prism Python 网关。请检查虚拟环境。")?;
+    let data = choice
+        .data_dir(config)
+        .ok_or("PRISM_DATA_DIR 必须是本机绝对路径。")?;
+    let _pinned = pin_directory(root).map_err(|_| "无法固定托管网关的程序目录。")?;
+    let process = GatewayProcess::spawn(root, &data)
+        .map_err(|_| "无法启动 Prism Python 网关。请检查虚拟环境。")?;
     let deadline = Instant::now() + Duration::from_secs(35);
     let outcome = loop {
         if closing.load(Ordering::Acquire) {
@@ -480,9 +512,9 @@ mod tests {
         save_root(&config, second.clone()).unwrap();
         assert!(save_root(&config, directory.clone()).is_err());
         assert_eq!(saved_root(&config).unwrap(), second);
-        assert!(with_logs_dir(&second, |_| panic!("missing directory")).is_none());
+        assert!(with_logs_dir(&second, &second, |_| panic!("missing directory")).is_none());
         fs::create_dir(second.join("logs")).unwrap();
-        let selected = with_logs_dir(&second, Path::to_path_buf).unwrap();
+        let selected = with_logs_dir(&second, &second, Path::to_path_buf).unwrap();
         assert_eq!(selected, second.join("logs"));
         fs::remove_dir_all(directory).unwrap();
     }

@@ -12,6 +12,7 @@ from threading import RLock
 from time import time
 from uuid import UUID, uuid4
 
+from app_paths import sessions_dir
 from local_paths import is_plain_file, pin_directory
 
 _LOG = logging.getLogger(__name__)
@@ -979,4 +980,4 @@ class AgentSessionStore:
         return {"status": "undone", "undo_id": undo_id, "path": record["path"]}
 
 
-SESSIONS = AgentSessionStore(Path(__file__).parent / "data" / "agent_sessions")
+SESSIONS = AgentSessionStore(sessions_dir())

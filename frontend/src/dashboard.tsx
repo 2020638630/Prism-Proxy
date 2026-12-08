@@ -1,7 +1,7 @@
 import { Activity, AlertTriangle, ArrowDownUp, CalendarDays, CircleDollarSign, Database, RefreshCw, Waypoints } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { CartesianGrid, Line, LineChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { api, compact, dollars, message, modelColor, quantity, smartDollars } from './api'
+import { api, compact, dollars, message, modelColor, quantity, smartDollars, type ProviderKeyState } from './api'
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, SegmentedTabs } from './ui'
 
 interface Cache {
@@ -146,6 +146,7 @@ function ErrorLog({ rows }: { rows: Stats['errors'] }) {
 }
 
 export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void }) {
+  const [needsProviders, setNeedsProviders] = useState(false)
   const [session, setSession] = useState('')
   const [sessions, setSessions] = useState<Session[]>()
   const [unattributed, setUnattributed] = useState(0)
@@ -158,6 +159,22 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
   const [metric, setMetric] = useState<Metric>('tokens')
   const [short, setShort] = useState(() => localStorage.getItem('dash.compact') === '1')
   const data = snapshot?.session === session ? snapshot.data : undefined
+
+  useEffect(() => {
+    const controller = new AbortController()
+    type Channel = ProviderKeyState & { enabled: boolean; configured: boolean; models: string[] }
+    void api<{ providers: Channel[]; native_models: string[] }>('/local/provider-settings', {
+      signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)]),
+    }).then(inventory => {
+      if (controller.signal.aborted) return
+      const enabled = inventory.providers.filter(channel => channel.enabled)
+      const keyed = enabled.filter(channel => channel.key_required && channel.models.length)
+      const noKeyedChannel = keyed.length > 0 && !keyed.some(channel => channel.configured)
+      const noModels = !inventory.native_models.length && !enabled.some(channel => channel.configured && channel.models.length)
+      setNeedsProviders(noKeyedChannel || noModels)
+    }).catch(() => { /* The statistics page is independent of inventory availability. */ })
+    return () => controller.abort()
+  }, [revision])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -249,6 +266,15 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
           <button type="button" className="btn-ghost-glass" title="刷新当前统计" disabled={loading} onClick={refresh}><RefreshCw size={14} />刷新</button>
           <span className="micro tabular">{loading ? '刷新中…' : remaining + 's 后自动刷新'}</span>
         </>} />
+
+      {needsProviders && <section className="surface provider-onboarding" aria-label="首次配置模型">
+        <div><strong>配置模型通道</strong><p className="micro">请在模型与服务中配置上游 API Key，或启用已配置的通道。</p></div>
+        <a className="btn-soft-glass" href="/model-settings?tab=channels" onClick={event => {
+          if (!onNavigate || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return
+          event.preventDefault()
+          onNavigate('/model-settings?tab=channels')
+        }}>前往配置</a>
+      </section>}
 
       <div className="dashboard-filter-inline">
         <span className="actions"><CalendarDays size={16} />会话筛选</span>

@@ -282,14 +282,18 @@ fn show_folder(path: &Path) -> windows::core::Result<()> {
 #[tauri::command]
 async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
     validate_bootstrap(&window)?;
-    let choice = gateway::project_root(&window.state::<Desktop>().config);
+    let state = window.state::<Desktop>();
+    let choice = gateway::project_root(&state.config);
+    let data = choice
+        .data_dir(&state.config)
+        .ok_or("请先配置有效的 Prism 程序与数据目录。")?;
     let root = choice.path.ok_or("请先配置有效的 Prism 目录。")?;
     tauri::async_runtime::spawn_blocking(move || {
-        gateway::with_logs_dir(&root, show_folder)
+        gateway::with_logs_dir(&root, &data, show_folder)
             .ok_or_else(|| {
                 format!(
                     "日志目录尚不存在或不是安全的本机目录：{}",
-                    root.join("logs").display()
+                    data.join("logs").display()
                 )
             })?
             .map_err(|_| "无法打开日志目录。".into())
