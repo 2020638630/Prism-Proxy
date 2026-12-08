@@ -321,6 +321,7 @@ export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permi
       <div className="model-select-wrap">
         <FolderOpen size={14} aria-hidden="true" />
         <GlassSelect ariaLabel="工作区" disabled={disabled} value={selected} placeholder="选择工作区"
+          emptyText="还没有工作区" emptyAction={{ label: '添加目录…', onClick: () => setShowBrowser(true) }}
           direction="up" compact onChange={onSelect} options={workspaces.map(item => ({ value: item.path, label: item.name }))} />
       </div>
       <button type="button" className="btn-ghost-glass" aria-label="选择工作区目录" title="选择工作区目录"

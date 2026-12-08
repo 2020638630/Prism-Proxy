@@ -642,47 +642,6 @@ export function Studio({ colab }: { colab: Colab }) {
 
       <div className="studio-grid">
         <div className="studio-preview">
-          <section className="surface canvas-panel">
-            <SectionHeader title="生图画布 · Qwen-Image-2.1"
-              actions={selected && !busy && (
-                <button className="icon-button" type="button" aria-label="全屏预览" onClick={() => setLightbox(true)}>
-                  <Expand size={16} />
-                </button>
-              )} />
-            <div className={'canvas data-panel' + (busy ? ' is-working' : selected ? '' : ' is-idle-empty')} aria-busy={busy}>
-              {busy ? (
-                <div className="canvas-placeholder">
-                  <span className="canvas-skeleton" aria-hidden="true" />
-                  <strong className="tabular"><span role="status">正在推理 ({steps} 步)</span> · {elapsed.toFixed(1)}s</strong>
-                  <span>图像生成完成后将自动保活 GPU 心跳</span>
-                </div>
-              ) : selected ? (
-                <button type="button" className="canvas-image" aria-label="打开图片灯箱" onClick={() => setLightbox(true)}>
-                  <img src={url} alt={selected.prompt} />
-                </button>
-              ) : (
-                <div className="canvas-placeholder">
-                  <Cpu size={28} />
-                  <strong>等待生成图像</strong>
-                  <span>输入提示词并点击生成，或从右侧历史画廊选择。</span>
-                </div>
-              )}
-            </div>
-
-            {selected && !busy && (
-              <div className="preview-footer">
-                <div className="tabular preview-meta">
-                  <strong>{selected.width} × {selected.height}</strong> · {selected.steps} 步 · Seed {selected.seed} · {selected.elapsed.toFixed(1)}s
-                </div>
-                <div className="actions">
-                  {url && <a className="btn-soft-glass" href={url} download={'qwen-' + selected.seed + '.png'}><Download size={14} />下载 PNG</a>}
-                  <button className="btn-soft-glass" type="button" onClick={() => void copy(selected)}><Clipboard size={14} />复制参数</button>
-                </div>
-              </div>
-            )}
-            {feedback && <Notice tone="good">{feedback}</Notice>}
-          </section>
-
           <form className="glass-island glass-specular parameter-card"
             onSubmit={event => { event.preventDefault(); void generate() }}>
             <label className="field">提示词
@@ -694,6 +653,12 @@ export function Studio({ colab }: { colab: Colab }) {
                   }
                 }} />
             </label>
+            <div className="actions studio-split">
+              <span className="micro">{!ready ? '请先在顶部算力条启动或连接 Colab GPU' : 'Enter / Ctrl+Enter 生成'}</span>
+              <button type="submit" className={ready && !watchdogInGrace && !lightbox ? 'btn-liquid-primary' : 'btn-soft-glass'} disabled={!ready || busy}>
+                <Sparkles size={15} />{busy ? '正在生成…' : '生成图片'}
+              </button>
+            </div>
             <div className="style-tags">
               {styles.map(style => (
                 <button type="button" className="chip" key={style}
@@ -739,14 +704,49 @@ export function Studio({ colab }: { colab: Colab }) {
 
             {needsKey && <label className="field">网关 Bearer 密钥<input type="password" autoComplete="off" value={key} onChange={event => setKey(event.target.value)} /></label>}
 
-            <div className="actions studio-split">
-              <span className="micro">{!ready ? '请先在顶部算力条启动或连接 Colab GPU' : 'Enter / Ctrl+Enter 生成'}</span>
-              <button type="submit" className={ready && !watchdogInGrace && !lightbox ? 'btn-liquid-primary' : 'btn-soft-glass'} disabled={!ready || busy}>
-                <Sparkles size={15} />{busy ? '正在生成…' : '生成图片'}
-              </button>
-            </div>
             {formError && <Notice>{formError}</Notice>}
           </form>
+
+          <section className="surface canvas-panel">
+            <SectionHeader title="生图画布 · Qwen-Image-2.1"
+              actions={selected && !busy && (
+                <button className="icon-button" type="button" aria-label="全屏预览" onClick={() => setLightbox(true)}>
+                  <Expand size={16} />
+                </button>
+              )} />
+            <div className={'canvas data-panel' + (busy ? ' is-working' : selected ? '' : ' is-idle-empty')} aria-busy={busy}>
+              {busy ? (
+                <div className="canvas-placeholder">
+                  <span className="canvas-skeleton" aria-hidden="true" />
+                  <strong className="tabular"><span role="status">正在推理 ({steps} 步)</span> · {elapsed.toFixed(1)}s</strong>
+                  <span>图像生成完成后将自动保活 GPU 心跳</span>
+                </div>
+              ) : selected ? (
+                <button type="button" className="canvas-image" aria-label="打开图片灯箱" onClick={() => setLightbox(true)}>
+                  <img src={url} alt={selected.prompt} />
+                </button>
+              ) : (
+                <div className="canvas-placeholder">
+                  <Cpu size={28} />
+                  <strong>等待生成图像</strong>
+                  <span>输入提示词并点击生成，或从右侧历史画廊选择。</span>
+                </div>
+              )}
+            </div>
+
+            {selected && !busy && (
+              <div className="preview-footer">
+                <div className="tabular preview-meta">
+                  <strong>{selected.width} × {selected.height}</strong> · {selected.steps} 步 · Seed {selected.seed} · {selected.elapsed.toFixed(1)}s
+                </div>
+                <div className="actions">
+                  {url && <a className="btn-soft-glass" href={url} download={'qwen-' + selected.seed + '.png'}><Download size={14} />下载 PNG</a>}
+                  <button className="btn-soft-glass" type="button" onClick={() => void copy(selected)}><Clipboard size={14} />复制参数</button>
+                </div>
+              </div>
+            )}
+            {feedback && <Notice tone="good">{feedback}</Notice>}
+          </section>
         </div>
 
         <div className="studio-controls">

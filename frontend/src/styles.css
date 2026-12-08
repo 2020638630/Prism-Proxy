@@ -89,6 +89,8 @@ html[data-theme="light"] {
   --diff-del-bg: rgba(220, 38, 38, 0.09);
   --diff-del-text: #7F1D1D;
   --overlay-scrim: rgba(24, 22, 18, 0.24);
+  --dialog-scrim: rgba(24, 22, 18, 0.50);
+  --popup-surface: #FFFFFF;
 }
 
 html[data-theme="dark"] {
@@ -143,6 +145,8 @@ html[data-theme="dark"] {
   --diff-del-bg: rgba(248, 113, 113, 0.14);
   --diff-del-text: #FCA5A5;
   --overlay-scrim: rgba(5, 8, 14, 0.58);
+  --dialog-scrim: rgba(5, 8, 14, 0.74);
+  --popup-surface: #19212F;
 
   --status-ok: #4ADE80;
   --status-ok-bg: rgba(74, 222, 128, 0.14);
@@ -202,6 +206,7 @@ html[data-theme="dark"][data-contrast="high"] {
   --text-muted: #CBD5E1;
   --glass-bg: rgba(12, 16, 23, 0.97);
   --glass-bg-elevated: #0E141D;
+  --popup-surface: #0E141D;
   --glass-bg-subtle: #0A0E14;
   --glass-border: #94A3B8;
   --glass-border-strong: #FFFFFF;
@@ -576,12 +581,10 @@ html[data-contrast="high"] .glass-specular::before { display: none; }
   position: absolute;
   top: calc(100% + 10px);
   right: 10px;
-  width: 258px;
+  width: min(330px, calc(100vw - 32px));
   padding: 14px 16px;
   border-radius: var(--radius-md);
-  background: var(--glass-bg-elevated);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--popup-surface);
   border: 1px solid var(--glass-border-strong);
   box-shadow: var(--glass-shadow);
   display: flex;
@@ -592,12 +595,16 @@ html[data-contrast="high"] .glass-specular::before { display: none; }
 
 .popover-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
   font-size: 13px;
   color: var(--text-secondary);
 }
+
+.popover-row > span { white-space: nowrap; }
+.popover-row > .switch { flex: none; }
 
 .switch {
   position: relative;
@@ -709,14 +716,12 @@ html[data-contrast="high"] .glass-specular::before { display: none; }
 .warn { color: var(--status-warn); }
 .bad { color: var(--status-danger); }
 
-/* Right Frosted Glass Review Drawer + Modal */
-.overlay { position: fixed; inset: 0; background: var(--overlay-scrim); z-index: 48; }
+/* Review surfaces and the full-window modal scrim */
+.overlay { position: fixed; inset: 0; background: var(--dialog-scrim); z-index: 48; }
 .sheet, .modal, .lightbox {
   position: fixed;
   z-index: 52;
-  background: var(--glass-bg-elevated);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--popup-surface);
   border: 1px solid var(--glass-border-strong);
   box-shadow: var(--glass-shadow);
   padding: 20px 22px;
@@ -1229,7 +1234,7 @@ html[data-contrast="high"] .glass-specular::before { display: none; }
 .canvas-panel, .history-panel, .parameter-card, .colab-card { padding: 16px; display: grid; gap: 12px; }
 
 .canvas {
-  display: grid; position: relative; place-items: center; min-height: clamp(290px, 42vw, 490px);
+  display: grid; position: relative; place-items: center; min-height: clamp(220px, 40dvh, 440px);
   background: var(--code-bg); border: 1px solid var(--data-border); border-radius: var(--radius-data); overflow: hidden;
 }
 .canvas-placeholder { display: grid; justify-items: center; gap: 8px; text-align: center; color: var(--text-muted); padding: 16px; }
@@ -1660,8 +1665,7 @@ html[data-contrast="high"] ::-webkit-scrollbar-thumb { background-color: var(--t
 
 /* Shared selection popovers */
 .glass-popover {
-  background: color-mix(in srgb, var(--glass-bg-elevated) 84%, var(--bg-solid));
-  backdrop-filter: var(--glass-blur);
+  background: var(--popup-surface);
   border: 1px solid var(--glass-border-strong);
   border-radius: var(--radius-md);
   box-shadow: var(--glass-shadow);
@@ -1682,7 +1686,7 @@ html[data-contrast="high"] ::-webkit-scrollbar-thumb { background-color: var(--t
 .choice-trigger > span:not(.model-color-dot) { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .choice-trigger > svg { flex: none; margin-left: auto; }
 .choice-menu {
-  position: absolute; z-index: 26; top: calc(100% + 6px); left: 0;
+  position: absolute; z-index: 42; top: calc(100% + 6px); left: 0;
   width: min(340px, 88vw); min-width: 100%;
   padding: 6px; display: flex; flex-direction: column; gap: 5px;
 }
@@ -1690,6 +1694,7 @@ html[data-contrast="high"] ::-webkit-scrollbar-thumb { background-color: var(--t
 .choice-menu input[type="search"] { width: 100%; flex: none; }
 .choice-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .choice-group, .choice-empty { padding: 6px 8px; color: var(--text-muted); font-size: 12px; }
+.choice-empty { display: grid; justify-items: start; gap: 8px; }
 .choice-group { font-weight: 620; }
 .choice-option {
   text-align: left; display: flex; align-items: center; gap: 8px;
@@ -1709,7 +1714,7 @@ html[data-contrast="high"] ::-webkit-scrollbar-thumb { background-color: var(--t
 .composer-params > button { max-width: 100%; }
 .composer-params > button span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .composer-param-panel {
-  position: absolute; z-index: 24; bottom: calc(100% + 9px); left: 0;
+  position: absolute; z-index: 40; bottom: calc(100% + 9px); left: 0;
   width: min(280px, 68vw); padding: 12px; display: grid; gap: 10px;
 }
 .composer-param-panel .choice-menu, .editor-form .choice-menu { width: 100%; }
@@ -1826,7 +1831,7 @@ html[data-theme="dark"] .md-frame-hint { display: block; margin-bottom: 4px; col
 
 /* Desktop chrome and narrow viewports */
 html[data-tauri="true"] { --caption-safe: 138px; --titlebar-h: 66px; }
-html[data-tauri="true"] .overlay, html[data-tauri="true"] .sheet { top: var(--titlebar-h); }
+html[data-tauri="true"] .sheet { top: var(--titlebar-h); }
 
 html[data-tauri="true"]:not([data-contrast="high"]),
 html[data-tauri="true"]:not([data-contrast="high"]) body {

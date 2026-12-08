@@ -52,7 +52,6 @@ function EndpointStrip() {
   const base = `${location.protocol}//${location.host}`
   const endpoints = [
     { key: 'openai', label: 'OpenAI', url: `${base}/v1` },
-    { key: 'claude', label: 'Claude', url: `${base}/v1/messages` },
   ]
 
   async function copyUrl(key: string, url: string) {

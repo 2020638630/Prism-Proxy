@@ -63,12 +63,13 @@ export function usePopoverDismiss(ref: { current: HTMLElement | null }, open: bo
 
 export function ChoicePopup({
   options, value, onChange, ariaLabel, placeholder, disabled, compact, direction = 'down', className = '',
-  searchable = false, showId = false, color, open: controlledOpen, onOpenChange,
+  searchable = false, showId = false, color, open: controlledOpen, onOpenChange, emptyText, emptyAction,
 }: {
   options: Choice[]; value: string; onChange: (value: string) => void; ariaLabel: string
   placeholder?: string; disabled?: boolean; compact?: boolean; direction?: 'up' | 'down'; className?: string
   searchable?: boolean; showId?: boolean; color?: (value: string) => string
   open?: boolean; onOpenChange?: (open: boolean) => void
+  emptyText?: string; emptyAction?: { label: string; onClick: () => void }
 }) {
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
@@ -87,6 +88,7 @@ export function ChoicePopup({
   }
   const visible = options.filter(item => !searchable || `${item.group ?? ''} ${item.label} ${item.value}`.toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = visible.filter(item => !item.disabled)
+  const showEmptyAction = options.length === 0 && emptyAction
   const selected = options.find(item => item.value === value)
   const activeValue = enabled[active]?.value
   usePopoverDismiss(root, open, () => setOpen(false), false)
@@ -121,7 +123,7 @@ export function ChoicePopup({
   const pick = (item: Choice) => { onChange(item.value); closeWithFocus() }
   function handleKey(event: KeyboardEvent) {
     if (event.nativeEvent.isComposing || event.keyCode === 229) return
-    if (event.key === 'Tab' && open) { setOpen(false); return }
+    if (event.key === 'Tab' && open && !showEmptyAction) { setOpen(false); return }
     if (event.key === 'Escape' && open) {
       event.preventDefault()
       event.stopPropagation()
@@ -142,7 +144,8 @@ export function ChoicePopup({
     groups.set(group, [...(groups.get(group) ?? []), option])
   }
   const optionId = (item: Choice) => `${id}-${options.indexOf(item)}`
-  return <div ref={root} className={`choice-popup ${searchable ? 'model-select-wrap' : ''} ${className}`} onKeyDown={handleKey}>
+  return <div ref={root} className={`choice-popup ${searchable ? 'model-select-wrap' : ''} ${className}`} onKeyDown={handleKey}
+    onBlur={event => { if (open && showEmptyAction && !event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
     <button ref={button} type="button" className={`choice-trigger ${compact ? 'is-compact' : ''}`}
       aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-activedescendant={open && !searchable && enabled[active] ? optionId(enabled[active]) : undefined}
@@ -157,7 +160,6 @@ export function ChoicePopup({
         aria-activedescendant={enabled[active] ? optionId(enabled[active]) : undefined}
         value={query} onChange={event => { setQuery(event.target.value); setActive(0) }} />}
       <div className="choice-list" ref={list} id={id} role="listbox" aria-label={ariaLabel}>
-        {visible.length === 0 && <div className="choice-empty">没有匹配项</div>}
         {Array.from(groups, ([group, items]) => <div key={group} role={group ? 'group' : 'presentation'} aria-label={group || undefined}>
           {group && <div className="choice-group">{group}</div>}
           {items.map(item => <button type="button" role="option" id={optionId(item)} key={item.value}
@@ -169,6 +171,11 @@ export function ChoicePopup({
           </button>)}
         </div>)}
       </div>
+      {visible.length === 0 && <div className="choice-empty">
+        <span role="status">{options.length === 0 ? emptyText || '没有匹配项' : '没有匹配项'}</span>
+        {showEmptyAction && <button type="button" className="btn-soft-glass"
+          onClick={() => { closeWithFocus(); showEmptyAction.onClick() }}>{showEmptyAction.label}</button>}
+      </div>}
     </div>}
   </div>
 }
