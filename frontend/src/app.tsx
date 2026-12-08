@@ -316,7 +316,6 @@ export function App() {
             <span>Prism</span>
             <span className={'live-dot ' + (gateway === true ? 'good' : gateway === false ? 'bad' : '')} />
           </a>
-          {desktop && desktopStatus && <span className="desktop-instance" title={desktopStatus}>{desktopStatus}</span>}
           <button type="button" className={'icon-button rail-toggle' + (route === chatPath ? '' : ' is-spacer')}
             onClick={toggleRail} title="切换会话栏 (Ctrl+B)" tabIndex={route === chatPath ? 0 : -1}
             aria-hidden={route !== chatPath} aria-label={railOpen ? '折叠会话侧栏' : '展开会话侧栏'} aria-expanded={railOpen}>
@@ -343,7 +342,7 @@ export function App() {
             title={gpuLabel}
           >
             <span className={'live-dot ' + gpuTone} />
-            <span>{colab.health?.gpu || 'Colab'} · {colab.health?.phase === 'ready' ? '在线' : gpuLabel}</span>
+            <span>{colab.health?.phase === 'ready' && !colab.error && colab.health.status === 'ok' ? gpuLabel : (colab.health?.gpu || 'Colab') + ' · ' + gpuLabel}</span>
           </button>
 
           <button
@@ -382,6 +381,10 @@ export function App() {
                   <Switch.Thumb />
                 </Switch.Root>
               </div>
+              {desktop && desktopStatus && <div className="popover-row desktop-about">
+                <span>关于 / 桌面实例</span>
+                <span className="desktop-about-value tabular" title={desktopStatus}>{desktopStatus}</span>
+              </div>}
             </div>
           )}
         </div>
@@ -395,8 +398,8 @@ export function App() {
 
       <main className="page-viewport">
         <Suspense fallback={<div className="scroll-module"><div className="panel empty">正在加载控制台…</div></div>}>
-          {route === '/studio' ? <Studio colab={colab} /> :
-            route === chatPath ? <Chat railOpen={railOpen} onToggleRail={toggleRail} /> :
+          {route === '/studio' ? <Studio colab={colab} onNavigate={navigate} /> :
+            route === chatPath ? <Chat railOpen={railOpen} onToggleRail={toggleRail} onNavigate={navigate} /> :
               route === '/model-settings' ? <Settings search={currentUrl.search} onNavigate={navigate} /> : <Dashboard onNavigate={navigate} />}
         </Suspense>
       </main>

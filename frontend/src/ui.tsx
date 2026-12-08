@@ -2,9 +2,9 @@ import * as Dialog from '@radix-ui/react-dialog'
 import { ChevronDown, X } from 'lucide-react'
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
-export function PageHeader({ title, description, actions }: { title: string; description: string; actions?: ReactNode }) {
+export function PageHeader({ title, description, actions }: { title: string; description?: string; actions?: ReactNode }) {
   return <header className="page-header">
-    <div><h1>{title}</h1><p>{description}</p></div>
+    <div><h1>{title}</h1>{description && <p>{description}</p>}</div>
     {actions && <div className="actions">{actions}</div>}
   </header>
 }
@@ -63,17 +63,18 @@ export function usePopoverDismiss(ref: { current: HTMLElement | null }, open: bo
 
 export function ChoicePopup({
   options, value, onChange, ariaLabel, placeholder, disabled, compact, direction = 'down', className = '',
-  searchable = false, showId = false, color, open: controlledOpen, onOpenChange, emptyText, emptyAction,
+  searchable = false, showId = false, color, open: controlledOpen, onOpenChange, emptyText, footerAction,
 }: {
   options: Choice[]; value: string; onChange: (value: string) => void; ariaLabel: string
   placeholder?: string; disabled?: boolean; compact?: boolean; direction?: 'up' | 'down'; className?: string
   searchable?: boolean; showId?: boolean; color?: (value: string) => string
   open?: boolean; onOpenChange?: (open: boolean) => void
-  emptyText?: string; emptyAction?: { label: string; onClick: () => void }
+  emptyText?: string; footerAction?: { label: string; onClick: () => void }
 }) {
   const id = useId()
   const root = useRef<HTMLDivElement>(null)
   const button = useRef<HTMLButtonElement>(null)
+  const footerButton = useRef<HTMLButtonElement>(null)
   const search = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const [localOpen, setLocalOpen] = useState(false)
@@ -88,7 +89,6 @@ export function ChoicePopup({
   }
   const visible = options.filter(item => !searchable || `${item.group ?? ''} ${item.label} ${item.value}`.toLowerCase().includes(query.trim().toLowerCase()))
   const enabled = visible.filter(item => !item.disabled)
-  const showEmptyAction = options.length === 0 && emptyAction
   const selected = options.find(item => item.value === value)
   const activeValue = enabled[active]?.value
   usePopoverDismiss(root, open, () => setOpen(false), false)
@@ -122,8 +122,9 @@ export function ChoicePopup({
   const closeWithFocus = () => { setOpen(false); button.current?.focus() }
   const pick = (item: Choice) => { onChange(item.value); closeWithFocus() }
   function handleKey(event: KeyboardEvent) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return
-    if (event.key === 'Tab' && open && !showEmptyAction) { setOpen(false); return }
+    if (event.nativeEvent.isComposing || event.keyCode === 229 ||
+      (event.target === footerButton.current && event.key !== 'Escape')) return
+    if (event.key === 'Tab' && open && !footerAction) { setOpen(false); return }
     if (event.key === 'Escape' && open) {
       event.preventDefault()
       event.stopPropagation()
@@ -145,7 +146,7 @@ export function ChoicePopup({
   }
   const optionId = (item: Choice) => `${id}-${options.indexOf(item)}`
   return <div ref={root} className={`choice-popup ${searchable ? 'model-select-wrap' : ''} ${className}`} onKeyDown={handleKey}
-    onBlur={event => { if (open && showEmptyAction && !event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
+    onBlur={event => { if (open && footerAction && !event.currentTarget.contains(event.relatedTarget)) setOpen(false) }}>
     <button ref={button} type="button" className={`choice-trigger ${compact ? 'is-compact' : ''}`}
       aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? id : undefined}
       aria-activedescendant={open && !searchable && enabled[active] ? optionId(enabled[active]) : undefined}
@@ -167,15 +168,15 @@ export function ChoicePopup({
             disabled={item.disabled} aria-selected={item.value === value} onMouseDown={event => event.preventDefault()}
             onClick={() => pick(item)}>
             {color && <span className="model-color-dot" style={{ background: color(item.value) }} />}
-            <span>{item.label}{showId && <small>{item.value}</small>}</span>
+            <span>{item.label}{showId && item.label !== item.value && <small>{item.value}</small>}</span>
           </button>)}
         </div>)}
       </div>
       {visible.length === 0 && <div className="choice-empty">
         <span role="status">{options.length === 0 ? emptyText || '没有匹配项' : '没有匹配项'}</span>
-        {showEmptyAction && <button type="button" className="btn-soft-glass"
-          onClick={() => { closeWithFocus(); showEmptyAction.onClick() }}>{showEmptyAction.label}</button>}
       </div>}
+      {footerAction && <div className="choice-footer"><button ref={footerButton} type="button" className="btn-soft-glass"
+        onClick={() => { closeWithFocus(); footerAction.onClick() }}>{footerAction.label}</button></div>}
     </div>}
   </div>
 }
@@ -203,6 +204,7 @@ export function DiffBlock({ content }: { content: string }) {
 export interface SegOption<T extends string> {
   value: T
   label: string
+  title?: string
 }
 
 export function SegmentedTabs<T extends string>({
@@ -259,6 +261,7 @@ export function SegmentedTabs<T extends string>({
         type="button"
         role="tab"
         aria-selected={active}
+        title={item.title}
         disabled={disabled}
         className={'seg-btn' + (active ? ' is-active' : '')}
         onClick={() => { if (!disabled) onChange(item.value) }}

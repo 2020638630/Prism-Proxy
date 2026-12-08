@@ -6,13 +6,13 @@ import { attachmentAccept, attachmentContent, attachmentLimit, readAttachment, t
 import { MarkdownMessage, SandboxPreview } from './markdown-view'
 import { MermaidDiagram } from './mermaid-view'
 import { type Inventory, modelPlatforms } from './model-catalog'
-import { chatHeaders, GatewayKey, ModelCombobox } from './model-controls'
+import { chatHeaders, GatewayKeyLink, ModelCombobox, rememberModel, useGatewayKey } from './model-controls'
 import {
   AutoEditReview, CheckpointReview, EditReview, WorkspaceBrowserSheet, WorkspaceControls,
   normalizeWorkspacePath, removeWorkspaceFromStorage, saveWorkspaceToStorage, savedWorkspaces,
   type AutoEdit, type CheckpointChange, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
 } from './pi-workspace-controls'
-import { DiffBlock, GlassSelect, Notice, Sheet, usePopoverDismiss } from './ui'
+import { DiffBlock, GlassSelect, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
 
 type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string }
 type Turn = { user: string; user_at?: number; turn_id?: string; changes?: CheckpointChange[]; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
@@ -27,8 +27,14 @@ type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: s
 
 const agentSessionKey = 'prism.pi-session'
 const effortLabels: Record<string, string> = { low: '低', medium: '中', high: '高', max: '最高' }
-const modeLabels: Record<ChatMode, string> = { pi: '普通对话', workspace: '项目工作区', chat: '临时直连' }
-const suggestions = ['总结代码架构亮点', '生成一个单页 HTML 数据看板', '帮我排查终端报错']
+const modeLabels: Record<ChatMode, string> = { chat: '临时直连', pi: '持续会话', workspace: '项目工作区' }
+const modeOptions = [
+  { value: 'chat', label: modeLabels.chat, title: '直连所选模型，当前对话不保存到历史。' },
+  { value: 'pi', label: modeLabels.pi, title: '保存对话历史，可从会话栏继续。' },
+  { value: 'workspace', label: modeLabels.workspace, title: '在选定的工作区使用文件工具。' },
+] as const
+const generalSuggestions = ['帮我解释一个概念', '对比两个方案的优缺点', '帮我排查报错']
+const workspaceSuggestions = ['总结这个项目的代码架构', '梳理核心模块及其依赖', '定位测试失败的原因']
 const permissionLabels: Record<WorkspacePermission, string> = { read_only: '只读', ask: '询问', auto_edit: '自动' }
 const editOutcomeLabels: Record<string, string> = { applied: '用户已批准并写入', recycled: '用户已批准移到回收站', rejected: '用户已拒绝' }
 
@@ -262,7 +268,9 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
   }
 }
 
-export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; onToggleRail?: () => void }) {
+export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
+  railOpen?: boolean; onToggleRail?: () => void; onNavigate?: (path: string) => void
+}) {
   const [inventory, setInventory] = useState<Inventory>()
   const [model, setModel] = useState('')
   const [mode, setMode] = useState<ChatMode>('pi')
@@ -276,11 +284,11 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   const [attachments, setAttachments] = useState<ChatAttachment[]>([])
   const [loadingAttachments, setLoadingAttachments] = useState(false)
   const [sessionId, setSessionId] = useState<string>(() => crypto.randomUUID())
-  const [key, setKey] = useState('')
+  const [key] = useGatewayKey()
   const [draft, setDraft] = useState('')
   const [turns, setTurns] = useState<Turn[]>([])
   const [pendingTurn, setPendingTurn] = useState<Turn>()
-  const [error, setError] = useState('')
+  const [error, setError] = useState<string | APIError>('')
   const [failedTools, setFailedTools] = useState<ToolRun[]>([])
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [sessionBusy, setSessionBusy] = useState(false)
@@ -451,7 +459,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
       if (!updateUI) return
       setSessions(current => current.filter(item => item.session_id !== id))
       await Promise.all([refreshSessions(), refreshArchived()])
-    }, reason => { if (updateUI) setError(message(reason)) }).finally(() => {
+    }, reason => { if (updateUI) setError(reason instanceof APIError ? reason : message(reason)) }).finally(() => {
       if (updateUI) setArchiving(current => current.filter(item => item !== id))
     })
   }
@@ -551,7 +559,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
     setError('')
     setSessionNotice('')
     try { await action() }
-    catch (reason) { setError(message(reason)) }
+    catch (reason) { setError(reason instanceof APIError ? reason : message(reason)) }
     finally { setSessionBusy(false) }
   }
 
@@ -642,7 +650,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         setInventory(inv)
         const firstModel = modelPlatforms(inv)[0]?.models[0]?.id
         if (firstModel) setModel(prev => prev || firstModel)
-      }, error => { if (!load.signal.aborted) setError(message(error)) })
+      }, error => { if (!load.signal.aborted) setError(error instanceof APIError ? error : message(error)) })
     void api<{ name: string | null; path: string | null; instructions_file?: string | null }>('/local/pi-workspace', { signal: load.signal })
       .then(({ name, path, instructions_file }) => {
         if (!name || !path) return
@@ -779,6 +787,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         },
       )
       if (controller.current === active) {
+        rememberModel(model)
         setTurns(previous => [...previous, snapshot(reply, Date.now() / 1000)])
         setAttachments([])
         if (mode !== 'chat') {
@@ -795,7 +804,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         setDraft(originalDraft)
         setAttachments(outgoingAttachments)
         setFailedTools(tools)
-        setError(active.signal.aborted ? '已停止生成，原消息已放回输入框。' : message(reason))
+        setError(active.signal.aborted ? '已停止生成，原消息已放回输入框。' : reason instanceof APIError ? reason : message(reason))
         if (edits.length || autoEdits.length || partial) setTurns(previous => [...previous, snapshot(partial || '回合已中断。')])
         if (mode !== 'chat') void refreshSessions()
       }
@@ -885,8 +894,7 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
   }
 
   const disabled = Boolean(pendingTurn) || sessionBusy || loadingAttachments
-  const paramSummary = [mode === 'workspace' ? '工作区' : mode === 'chat' ? '临时直连' : '',
-    reasoning_effort ? effortLabels[reasoning_effort] ?? reasoning_effort : ''].filter(Boolean).join(' · ') || '参数'
+  const emptyConversation = turns.length === 0 && !pendingTurn
   const selectedCheckpoint = turns.find(turn => turn.turn_id && turn.turn_id === checkpointId)
   const drawerProposalId = drawer?.proposalId
   const drawerResult = drawerProposalId ? editOutcomes[drawerProposalId] : undefined
@@ -1067,20 +1075,21 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
         <button className="button primary" type="button" onClick={downloadConversation}>下载 Markdown</button>
       </div>
     </Sheet>}
-    <div className="chat-stage" ref={stage}>
+    <div className={emptyConversation ? "chat-stage is-empty" : "chat-stage"} ref={stage}>
       <div className="chat-stream-scroll" ref={scroll} aria-label="对话记录" onScroll={event => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget
         pinned.current = scrollHeight - scrollTop - clientHeight < 65
       }}>
         <div className="chat-column">
-          {!turns.length && !pendingTurn && (
+          {emptyConversation && (
             <div className="chat-empty">
               <MessageSquare size={26} />
-              <strong>{mode === 'pi' ? '普通对话（自动保存历史）' : mode === 'workspace' ? '项目工作区 Agent' : '临时直连模式（不保存历史）'}</strong>
+              <strong>{mode === 'workspace' ? '从工作区开始' : '今天想聊点什么？'}</strong>
+              {mode !== 'workspace' && <span>{mode === 'pi' ? '对话会自动保存到会话历史' : '临时对话不保存历史'}</span>}
               {mode === 'workspace' && <span className="empty-workspace">
                 <span className="mono" title={workspace}>{workspace || '尚未选择工作区'}</span> · {permissionLabels[workspacePermission]}
               </span>}
-              <div className="chat-suggestions">{suggestions.map(text => <button key={text} className="btn-soft-glass"
+              <div className="chat-suggestions">{(mode === 'workspace' ? workspaceSuggestions : generalSuggestions).map(text => <button key={text} className="btn-soft-glass"
                 type="button" onClick={() => { setDraft(text); inputRef.current?.focus() }}>{text}</button>)}</div>
             </div>
           )}
@@ -1154,12 +1163,17 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
             </button>
           </div>}
           {sessionNotice && <Notice tone="good">{sessionNotice}</Notice>}
-          {error && <Notice>{error}<ToolRuns tools={failedTools} onInspect={inspect} /></Notice>}
+          {error && <Notice>{typeof error === 'string' ? error : error.message}
+            {error instanceof APIError && error.status === 401 && <> · <GatewayKeyLink onNavigate={onNavigate} /></>}
+            <ToolRuns tools={failedTools} onInspect={inspect} /></Notice>}
         </div>
       </div>
 
-      {/* Floating Bottom Glass Composer */}
       <form className="composer-dock" ref={dock} onSubmit={event => { event.preventDefault(); void send() }}>
+        <div className="composer-modes">
+          <SegmentedTabs ariaLabel="运行模式" options={modeOptions} value={mode}
+            onChange={next => requestConversation(next)} disabled={disabled} compact />
+        </div>
         <div className={'glass-island glass-specular composer-shell' + (pendingTurn ? ' is-working' : '')}>
           {mode === 'workspace' && (
             <WorkspaceControls
@@ -1215,21 +1229,15 @@ export function Chat({ railOpen = true, onToggleRail }: { railOpen?: boolean; on
               <div className="composer-params" ref={parameterRef}>
                 <button type="button" className="btn-ghost-glass" disabled={disabled} aria-expanded={paramsOpen} aria-haspopup="dialog"
                   onClick={() => { setParamsOpen(open => !open); setModelOpen(false) }}>
-                  <SlidersHorizontal size={14} /><span>{paramSummary}</span>
+                  <SlidersHorizontal size={14} /><span>参数</span>
                 </button>
                 {paramsOpen && <div className="glass-popover composer-param-panel" role="dialog" aria-label="对话参数">
-                  <div className="field">运行模式
-                    <GlassSelect ariaLabel="运行模式" value={mode}
-                      options={Object.entries(modeLabels).map(([value, label]) => ({ value, label }))}
-                      onChange={next => requestConversation(next as ChatMode)} />
-                  </div>
                   <div className="field">推理强度
                     <GlassSelect ariaLabel="推理强度" value={reasoning_effort ?? ''} disabled={!efforts.length}
                       options={[{ value: '', label: '默认' }, ...efforts.map(value => ({ value, label: effortLabels[value] ?? value }))]}
                       onChange={setEffort} />
                     {!efforts.length && <span className="micro">当前模型仅支持默认设置</span>}
                   </div>
-                  <GatewayKey value={key} onChange={setKey} />
                 </div>}
               </div>
             </div>

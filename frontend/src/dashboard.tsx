@@ -154,6 +154,7 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
   const [revision, setRevision] = useState(0)
   const [loading, setLoading] = useState(true)
   const [remaining, setRemaining] = useState(60)
+  const [period, setPeriod] = useState<'today' | 'week'>('today')
   const [metric, setMetric] = useState<Metric>('tokens')
   const [short, setShort] = useState(() => localStorage.getItem('dash.compact') === '1')
   const data = snapshot?.session === session ? snapshot.data : undefined
@@ -202,18 +203,20 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
   const today = data?.today
   const globalToday = data?.global_today ?? today
   const missing = data?.global_missing_prices ?? data?.missing_prices ?? []
-  const cache = today?.cache_observation
-  const ratio = cache ? cache.token_hit_ratio : today?.cache_hit_ratio
+  const selected = period === 'week' ? data?.total : today
+  const periodLabel = period === 'week' ? '近 7 日' : '今日'
+  const cache = selected?.cache_observation
+  const ratio = cache ? cache.token_hit_ratio : selected?.cache_hit_ratio
   const q = (value: number) => quantity(value, short)
-  const kpis = today ? [
-    { label: '今日估算花费', Icon: CircleDollarSign, value: smartDollars(today.cost), detail: '近 7 日累计 ' + smartDollars(data!.total.cost), title: data?.prices_note },
-    { label: '今日 Token 总量', Icon: Waypoints, value: q(tokens(today)), detail: '输入 ' + q(today.tokens_in) + ' · 输出 ' + q(today.tokens_out) },
-    { label: '今日请求数', Icon: Activity, value: q(today.requests), detail: '失败 ' + q(today.fail) + ' · 成功率 ' + (today.requests ? ((today.requests - today.fail) / today.requests * 100).toFixed(1) + '%' : '—') },
+  const kpis = selected && data ? [
+    { label: periodLabel + '估算花费', Icon: CircleDollarSign, value: smartDollars(selected.cost), detail: period === 'today' ? '近 7 日累计 ' + smartDollars(data.total.cost) : '今日 ' + smartDollars(data.today.cost), title: data.prices_note },
+    { label: periodLabel + ' Token 总量', Icon: Waypoints, value: q(tokens(selected)), detail: '输入 ' + q(selected.tokens_in) + ' · 输出 ' + q(selected.tokens_out) },
+    { label: periodLabel + '请求数', Icon: Activity, value: q(selected.requests), detail: '失败 ' + q(selected.fail) + ' · 成功率 ' + (selected.requests ? ((selected.requests - selected.fail) / selected.requests * 100).toFixed(1) + '%' : '—') },
     { label: '缓存命中率', Icon: Database, value: ratio == null || (cache && cache.sampled_requests < 20) ? '—' : (ratio * 100).toFixed(1) + '%',
-      detail: cache ? (cache.sampled_requests < 20 ? '样本不足（' + q(cache.sampled_requests) + '）' : '完整样本 ' + q(cache.sampled_requests) + ' · 命中 ' + q(cache.hit) + ' · 零值 ' + q(cache.zero)) : '缓存读取 ' + q(today.tokens_cached ?? today.cached ?? 0),
+      detail: cache ? (cache.sampled_requests < 20 ? '样本不足（' + q(cache.sampled_requests) + '）' : '完整样本 ' + q(cache.sampled_requests) + ' · 命中 ' + q(cache.hit) + ' · 零值 ' + q(cache.zero)) : '缓存读取 ' + q(selected.tokens_cached ?? selected.cached ?? 0),
       title: '仅按成功、单次上游且完整报告输入和缓存的样本计算 Token 命中率。' },
   ] : []
-  const models = Object.entries(today?.by_model ?? {}).sort((a, b) => b[1] - a[1])
+  const models = Object.entries(selected?.by_model ?? {}).sort((a, b) => b[1] - a[1])
   const modelTotal = models.reduce((sum, [, count]) => sum + count, 0) || 1
   const block = globalToday?.mode.toLowerCase() === 'block'
   const sessionOptions = [
@@ -235,8 +238,13 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
     <div className="module-inner">
       <PageHeader title="用量看板" description="查看网关流量、费用、缓存与全局限额。"
         actions={<>
-          {globalToday && <span className={'status-indicator' + (block ? '' : ' is-warn')}>
-            <span aria-hidden="true" />{block ? '超限拦截' : '仅预警'}</span>}
+          {globalToday && <button type="button" className={'status-indicator btn-soft-glass' + (block ? '' : ' is-warn')}
+            title="前往全局限额" onClick={() => {
+              if (onNavigate) onNavigate('/model-settings?tab=budget')
+              else location.assign('/model-settings?tab=budget')
+            }}>
+            <span aria-hidden="true" />{block ? '超限拦截' : '仅预警'}
+          </button>}
           <button type="button" className="btn-soft-glass" aria-pressed={short} onClick={toggleNumbers}><ArrowDownUp size={14} />{short ? '数字：简写' : '数字：完整'}</button>
           <button type="button" className="btn-ghost-glass" title="刷新当前统计" disabled={loading} onClick={refresh}><RefreshCw size={14} />刷新</button>
           <span className="micro tabular">{loading ? '刷新中…' : remaining + 's 后自动刷新'}</span>
@@ -267,22 +275,27 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
       </div>}
 
       {data && today && globalToday ? <>
+        <div className="stats-period">
+          <SegmentedTabs ariaLabel="统计口径" compact value={period} onChange={setPeriod}
+            options={[{ value: 'today', label: '今日' }, { value: 'week', label: '近 7 日' }]} />
+          {period === 'today' && today.requests === 0 && <span className="micro" role="status">今天还没有请求</span>}
+        </div>
         <div className="kpi-grid">{kpis.map(({ label, Icon, value, detail, title }) =>
           <section className="surface kpi" key={label} title={title}><div className="kpi-label"><h2>{label}</h2><Icon size={16} /></div>
             <div className="kpi-value tabular">{value}</div>
             <span className="tabular">{detail}</span>
             {label === '缓存命中率' && cache && <details className="cache-details">
-              <summary>缓存与签名观测</summary><p>未报告 {q(cache.unreported)} · 未知 {q(cache.unknown)} · 无效 {q(cache.invalid)}</p>
+              <summary>诊断信息</summary><p>未报告 {q(cache.unreported)} · 未知 {q(cache.unknown)} · 无效 {q(cache.invalid)}</p>
               {cache.signature_cache && <p>签名样本 {q(cache.signature_cache.observed_requests)} · 查询 {q(cache.signature_cache.lookups)} · 命中 {q(cache.signature_cache.hits)} · 缺失 {q(cache.signature_cache.misses)} · 历史降级 {q(cache.signature_cache.degraded_calls)} · 逐出 {q(cache.signature_cache.evictions)}</p>}
             </details>}
           </section>)}</div>
 
-        <Limits today={globalToday} short={short} />
         <Trend rows={data.daily} metric={metric} setMetric={setMetric} />
+        <Limits today={globalToday} short={short} />
 
         <div className="breakdown-grid">
           <section className="surface breakdown-panel">
-            <SectionHeader title="今日模型分布" actions={<Badge>{q(models.length)} 个活跃模型</Badge>} />
+            <SectionHeader title={periodLabel + '模型分布'} actions={<Badge>{q(models.length)} 个活跃模型</Badge>} />
             {models.length ? <ul className="model-rows">{models.map(([name, count]) => {
               const color = modelColor(name)
               return <li key={name}>
@@ -292,7 +305,7 @@ export function Dashboard({ onNavigate }: { onNavigate?: (path: string) => void 
                 </div>
                 <div className="bar"><i style={{ width: count / Math.max(1, models[0][1]) * 100 + '%', background: color }} /></div>
               </li>
-            })}</ul> : <div className="empty">今日暂无模型调用</div>}
+            })}</ul> : <div className="empty">{periodLabel}暂无模型调用</div>}
           </section>
           <ErrorLog key={session} rows={data.errors} />
         </div>

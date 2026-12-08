@@ -4,7 +4,7 @@ import { Activity, Box, Check, ChevronRight, Cloud, Copy, ImageIcon, MessageSqua
 import { useCallback, useEffect, useState } from 'react'
 import { api, compact, dollars, message, number, put } from './api'
 import { googleServices, nativeCatalog, providerLabel, type Inventory, type Provider } from './model-catalog'
-import { ModelConnectionTest } from './model-controls'
+import { GatewayKey, ModelConnectionTest, useGatewayKey } from './model-controls'
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
 interface FailoverProvider extends Provider {
@@ -34,7 +34,7 @@ function SearchInput({ value, onChange, label }: { value: string; onChange: (val
 }
 
 const providerPath = (name: string) => '/local/provider-settings/' + encodeURIComponent(name)
-const states = { all: '全部状态', enabled: '已启用', disabled: '已暂停', unconfigured: '未配置' }
+const states = { all: '全部状态', enabled: '已就绪', disabled: '已暂停', unconfigured: '缺少 Key' }
 const stateOf = (provider: Provider) => !provider.configured ? 'unconfigured' : provider.enabled ? 'enabled' : 'disabled'
 const quantityForCount = (value: number) => value >= 1000 ? number(value) + ' (' + compact(value) + ')' : number(value)
 
@@ -132,10 +132,20 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
   }
 
   async function saveModels(provider: Provider) {
-    setSaving(provider.name)
     setEditError('')
+    const models = list.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    const seen = new Set<string>()
+    const duplicates = new Set<string>()
+    for (const model of models) {
+      if (seen.has(model)) duplicates.add(model)
+      seen.add(model)
+    }
+    if (duplicates.size) {
+      setEditError('模型 ID 重复：' + [...duplicates].join('、'))
+      return
+    }
+    setSaving(provider.name)
     try {
-      const models = [...new Set(list.split(/\r?\n/).map(line => line.trim()).filter(Boolean))]
       await put(providerPath(provider.name) + '/models', { models })
       setProviders(current => current.map(item => item.name === provider.name
         ? { ...item, models: models.map(name => provider.name + '/' + name), upstream_models: models } : item))
@@ -162,7 +172,6 @@ function Channels({ providers, nativeModels, setProviders, reload }: {
         </div>
         <h3 className="channel-title">Google</h3>
         <p className="micro">{nativeGroups.length || providers.some(provider => provider.name === 'vertex-maas') ? 'Google Cloud Vertex AI、Google AI Studio 和 Colab' : 'Google AI Studio 和 Colab'}</p>
-        <div className="actions"><Badge>聚合</Badge><Badge tone={enabledGoogle ? 'good' : ''} dot>{enabledGoogle ? '已启用' : '无启用项'}</Badge></div>
         <div className="channel-foot">
           <span className="tabular">{quantityForCount(totalGoogleModels)} 个模型</span>
           <button type="button" className="btn-ghost-glass" onClick={() => setGoogleOpen(true)}>查看配置<ChevronRight size={15} /></button>
@@ -258,19 +267,21 @@ function Pricing({ data, inventory, reload, model }: { data: Prices; inventory?:
     {feedback && <Notice tone="good">{feedback}</Notice>}
     <div className="surface price-panel">
       <SectionHeader title="模型价格表" description="每百万 Token 的价格，按配置币种显示。" actions={<Badge>{models.length} 个模型</Badge>} />
-      {models.length ? <table className="price-table">
-        <thead><tr><th scope="col">模型 ID</th><th scope="col">币种</th><th scope="col">未缓存输入</th><th scope="col">输出</th><th scope="col">缓存命中</th></tr></thead>
+      {models.length ? <div className="price-table-scroll" role="region" aria-label="模型价格明细" tabIndex={0}>
+      <table className="price-table">
+        <thead><tr><th scope="col">模型 ID</th><th scope="col">币种</th><th scope="col">未缓存输入</th><th scope="col">输出</th><th scope="col">缓存命中</th><th scope="col">操作</th></tr></thead>
         <tbody>{models.map(id => {
           const price = priceOf(id)
-          return <tr key={id} className="price-row" onClick={() => setEditor(id)}>
-            <th scope="row"><button className="price-model-button mono" type="button"
-              onClick={event => { event.stopPropagation(); setEditor(id) }}>{id}</button>
+          return <tr key={id}>
+            <th scope="row"><span className="price-model-id mono" title={id}>{id}</span>
               {!price && <span className="price-missing"><Badge tone="warn">缺价</Badge></span>}</th>
             <td>{price?.currency ?? '—'}</td><td className="tabular">{price ? number(price.input) : '—'}</td>
             <td className="tabular">{price ? number(price.output) : '—'}</td><td className="tabular">{price?.cached_input != null ? number(price.cached_input) : '—'}</td>
+            <td><button className="btn-ghost-glass" type="button" aria-label={'编辑 ' + id + ' 的价格'}
+              onClick={() => setEditor(id)}>编辑</button></td>
           </tr>
         })}</tbody>
-      </table> : <div className="empty">没有匹配的模型</div>}
+      </table></div> : <div className="empty">没有匹配的模型</div>}
     </div>
     {editor !== null && <PriceEditor key={editor} id={editor} price={priceOf(editor)} currencies={data.currencies}
       close={() => setEditor(null)} save={savePrice} />}
@@ -318,28 +329,58 @@ const limits = [
   ['daily_uncached', '每日未命中 Token'], ['daily_cost', '每日估算费用（USD）'], ['hard_mult', '硬限额倍数'],
 ] as const
 
+type Limit = typeof limits[number][0]
+type LimitDraft = Record<Limit, { enabled: boolean; value: string; lastValue: string }>
+const rememberedLimitsKey = 'prism.budget-last-values'
+
+function makeLimitDraft(budget: Budget, previous: Partial<Record<Limit, string>> = {}): LimitDraft {
+  return Object.fromEntries(limits.map(([key]) => {
+    const enabled = budget[key] > 0
+    const candidate = enabled ? String(budget[key]) : previous[key]
+    const value = typeof candidate === 'string' && Number.isFinite(Number(candidate)) && Number(candidate) > 0 ? candidate : ''
+    return [key, { enabled, value, lastValue: value }]
+  })) as LimitDraft
+}
+
+function readRememberedLimits(): Partial<Record<Limit, string>> {
+  try { return JSON.parse(localStorage.getItem(rememberedLimitsKey) || '{}') || {} }
+  catch { return {} }
+}
+
 function BudgetForm({ initial }: { initial: Budget }) {
-  const [saved, setSaved] = useState(initial)
-  const [values, setValues] = useState(() => Object.fromEntries(limits.map(([key]) => [key, String(initial[key])])))
+  const [saved, setSaved] = useState(() => ({ mode: initial.mode, draft: makeLimitDraft(initial, readRememberedLimits()) }))
+  const [draft, setDraft] = useState(saved.draft)
   const [mode, setMode] = useState(initial.mode)
   const [saving, setSaving] = useState(false)
   const [feedback, setFeedback] = useState({ text: '', error: false })
 
   function reset() {
     setMode(saved.mode)
-    setValues(Object.fromEntries(limits.map(([key]) => [key, String(saved[key])])))
+    setDraft(saved.draft)
     setFeedback({ text: '', error: false })
   }
 
+  const dailyCost = draft.daily_cost.enabled ? Number(draft.daily_cost.value) : 0
+  const multiplier = draft.hard_mult.enabled ? Number(draft.hard_mult.value) : 0
+  const validExample = dailyCost > 0 && multiplier > 0 && Number.isFinite(dailyCost * multiplier)
+
   return <form className="surface budget-panel" onSubmit={async event => {
     event.preventDefault()
+    const invalid = limits.find(([key]) => draft[key].enabled && !(Number(draft[key].value) > 0))
+    if (invalid) { setFeedback({ text: invalid[1] + '启用后必须大于 0。', error: true }); return }
     setSaving(true)
     setFeedback({ text: '', error: false })
     try {
       const result = await put<Budget>('/local/budget-settings', {
-        mode, ...Object.fromEntries(limits.map(([key]) => [key, Number(values[key])])),
+        mode, ...Object.fromEntries(limits.map(([key]) => [key, draft[key].enabled ? Number(draft[key].value) : 0])),
       })
-      setSaved(result)
+      const remembered = Object.fromEntries(limits.map(([key]) => [key, draft[key].lastValue]))
+      try { localStorage.setItem(rememberedLimitsKey, JSON.stringify(remembered)) }
+      catch { /* Restoring values in the current view remains available. */ }
+      const next = makeLimitDraft(result, remembered)
+      setSaved({ mode: result.mode, draft: next })
+      setMode(result.mode)
+      setDraft(next)
       setFeedback({ text: '限额已保存并生效', error: false })
     } catch (error) {
       setFeedback({ text: message(error), error: true })
@@ -347,7 +388,7 @@ function BudgetForm({ initial }: { initial: Budget }) {
       setSaving(false)
     }
   }}>
-    <SectionHeader title="全局限额" description="适用于所有会话。限额数值为 0 时关闭对应限制。" />
+    <SectionHeader title="全局限额" description="适用于所有会话，关闭开关即可停用对应限制。" />
     <div className="field budget-mode">限额策略
       <GlassSelect ariaLabel="限额策略" value={mode} onChange={value => setMode(value as Budget['mode'])}
         options={[{ value: 'warn', label: '仅预警' }, { value: 'block', label: '超限拦截' }]} />
@@ -355,12 +396,34 @@ function BudgetForm({ initial }: { initial: Budget }) {
     <div className="budget-grid">
       {limits.map(([key, label]) => {
         const decimal = key === 'daily_cost' || key === 'hard_mult'
-        const value = Number(values[key])
-        return <label className="field" key={key}>{label}<span className="number-field">
-          <input type="number" min="0" max={decimal ? 1000000000 : Number.MAX_SAFE_INTEGER} step={decimal ? 'any' : '1'} required
-            value={values[key]} onChange={event => setValues(previous => ({ ...previous, [key]: event.target.value }))} />
-          <output className="tabular micro">{values[key] && Number.isFinite(value) ? key === 'daily_cost' ? dollars(value) : key === 'hard_mult' ? number(value) + '×' : compact(value) : '—'}</output>
-        </span></label>
+        const { enabled, value } = draft[key]
+        const amount = Number(value)
+        return <div className="field budget-limit" key={key}>
+          <div className="budget-limit-heading">
+            <label htmlFor={'budget-' + key}>{label}</label>
+            <Switch.Root type="button" className="switch" aria-label={'启用' + label} checked={enabled} disabled={saving}
+              onCheckedChange={checked => setDraft(previous => ({
+                ...previous, [key]: { ...previous[key], enabled: checked, value: previous[key].lastValue },
+              }))}><Switch.Thumb /></Switch.Root>
+          </div>
+          <div className="number-field">
+            <input id={'budget-' + key} type="number" min={decimal ? 0 : 1} max={decimal ? 1000000000 : Number.MAX_SAFE_INTEGER}
+              step={decimal ? 'any' : '1'} required={enabled} disabled={!enabled || saving} value={value}
+              onChange={event => {
+                const { value: nextValue, validity } = event.currentTarget
+                const remember = validity.valid && Number(nextValue) > 0
+                setDraft(previous => ({
+                  ...previous, [key]: { enabled, value: nextValue, lastValue: remember ? nextValue : previous[key].lastValue },
+                }))
+              }} />
+            <output className="tabular micro">{enabled && value && Number.isFinite(amount)
+              ? key === 'daily_cost' ? dollars(amount) : key === 'hard_mult' ? number(amount) + '×' : compact(amount)
+              : enabled ? '—' : '已关闭'}</output>
+          </div>
+          {key === 'hard_mult' && <p className="micro">{validExample
+            ? '费用硬上限示例：' + dollars(dailyCost) + ' × ' + number(multiplier) + ' = ' + dollars(dailyCost * multiplier)
+            : '同时启用每日估算费用和硬限额倍数后，显示费用硬上限。'}</p>}
+        </div>
       })}
     </div>
     {feedback.text && <Notice tone={feedback.error ? 'bad' : 'good'}>{feedback.text}</Notice>}
@@ -390,7 +453,10 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
   const [priceError, setPriceError] = useState('')
   const [revision, setRevision] = useState(0)
   const [testingModel, setTestingModel] = useState(false)
-  const model = new URLSearchParams(search).get('model')
+  const [gatewayKey, setGatewayKey] = useGatewayKey()
+  const params = new URLSearchParams(search)
+  const openGatewayKey = params.get('gateway') === 'key'
+  const model = params.get('model')
 
   const loadInventory = useCallback(async () => {
     setInventoryError('')
@@ -425,9 +491,7 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
           <button className="btn-ghost-glass" type="button" onClick={refresh}><RefreshCw size={14} />刷新</button>
         </>} />
 
-      <EndpointStrip />
-
-      {testingModel && inventory && <ModelConnectionTest inventory={inventory} onClose={() => setTestingModel(false)} />}
+      {testingModel && inventory && <ModelConnectionTest inventory={inventory} onClose={() => setTestingModel(false)} onNavigate={onNavigate} />}
 
       <Tabs.Root value={tab === 'native' && inventory?.vertex_enabled === false ? 'channels' : tab} onValueChange={changeTab}>
         <Tabs.List className="settings-tabs" aria-label="模型与服务">
@@ -436,6 +500,14 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
           ))}
         </Tabs.List>
         <Tabs.Content value="channels" className="tab-pane-body">
+          <EndpointStrip />
+          <details className="surface gateway-key-settings" key={String(openGatewayKey)} open={openGatewayKey || undefined}>
+            <summary>网关鉴权 Key</summary>
+            <div className="field">
+              <GatewayKey value={gatewayKey} onChange={setGatewayKey} />
+              <p className="micro">仅用于当前标签页的本地网关鉴权，对话、生图和模型连通性测试共用。无需填写上游平台 Key。</p>
+            </div>
+          </details>
           {inventoryError && <Notice>{inventoryError}</Notice>}
           {inventory ? <Channels providers={inventory.providers} nativeModels={inventory.native_models} reload={loadInventory}
             setProviders={update => setInventory(current => current && { ...current, providers: update(current.providers) })} /> :

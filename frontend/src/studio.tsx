@@ -4,7 +4,8 @@ import { Check, ChevronDown, Clipboard, Clock3, Cpu, Download, Expand, ImageIcon
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, APIError, isWorking, message, phaseLabel, phaseTone, type Health, type WatchdogStatus } from './api'
 import { deleteImage, readGallery, saveImage, type Parameters, type RecordImage } from './gallery'
-import { Badge, Notice, SectionHeader } from './ui'
+import { chatHeaders, GatewayKeyLink, useGatewayKey } from './model-controls'
+import { Badge, Notice, PageHeader, SectionHeader } from './ui'
 
 const model = 'qwen-image-2.1'
 const styles = ['电影级光影', '中式仙境', '赛博朋克', '二次元立绘']
@@ -333,7 +334,7 @@ function ColabComputeBar({ colab, generating, onGraceChange }: { colab: Colab; g
       </div>
     )}
 
-    <div className="guardrail-strip data-panel is-locked">
+    <div className="guardrail-strip data-panel is-locked" title="锁定 97% 显存上限与空闲自动释放，防止 Agent 耗尽算力。仅可通过环境变量调整。">
       <span className="actions"><LockKeyhole size={14} aria-hidden="true" />Agent 成本护栏</span>
       <Badge>已锁定</Badge>
     </div>
@@ -450,9 +451,12 @@ function ShareCard({ visible }: { visible: boolean }) {
     }
   }
 
-  return <section className="surface colab-card">
-    <SectionHeader title="临时外网分享" description="仅开放生图 · 随机密码保护"
-      actions={<Badge tone={busy ? 'warn' : state?.running ? 'good' : ''} dot>{busy ? '处理中…' : state?.running ? '进行中' : '未开启'}</Badge>} />
+  return <details className="surface colab-card share-card">
+    <summary><span>临时外网分享</span>
+      <Badge tone={busy ? 'warn' : state?.running ? 'good' : ''} dot>{busy ? '处理中…' : state?.running ? '进行中' : '未开启'}</Badge>
+    </summary>
+    <div className="share-card-body">
+    <p className="micro">仅开放生图 · 随机密码保护</p>
     {!state?.running ? <>
       <label className="field">本次分享最多生图张数
         <input type="number" min={1} max={200} value={maxImages} disabled={busy}
@@ -476,7 +480,8 @@ function ShareCard({ visible }: { visible: boolean }) {
       </div>
     </>}
     {(err || state?.error) && <Notice>{err || state?.error}</Notice>}
-  </section>
+    </div>
+  </details>
 }
 
 function useImageUrl(image?: Blob) {
@@ -499,14 +504,14 @@ function Thumbnail({ record, disabled, select }: { record: RecordImage; disabled
   </button>
 }
 
-export function Studio({ colab }: { colab: Colab }) {
+export function Studio({ colab, onNavigate }: { colab: Colab; onNavigate?: (path: string) => void }) {
   const [prompt, setPrompt] = useState('')
   const [preset, setPreset] = useState('square')
   const [width, setWidth] = useState('1024')
   const [height, setHeight] = useState('1024')
   const [steps, setSteps] = useState(30)
   const [seed, setSeed] = useState('-1')
-  const [key, setKey] = useState('')
+  const [key] = useGatewayKey()
   const [needsKey, setNeedsKey] = useState(false)
   const [history, setHistory] = useState<RecordImage[]>([])
   const [selected, setSelected] = useState<RecordImage>()
@@ -569,7 +574,7 @@ export function Studio({ colab }: { colab: Colab }) {
     if (!seed.trim() || !Number.isSafeInteger(requestedSeed) || requestedSeed < -1) {
       setFormError('Seed 必须为 -1 或非负安全整数。'); return
     }
-    if (needsKey && !key.trim()) { setFormError('请输入网关的 Bearer 密钥。'); return }
+    setNeedsKey(false)
     const [w, h] = dimensions
     const actualSeed = requestedSeed === -1 ? crypto.getRandomValues(new Uint32Array(1))[0] : requestedSeed
     const started = Date.now()
@@ -578,7 +583,7 @@ export function Studio({ colab }: { colab: Colab }) {
     try {
       const result = await api<{ data: { b64_json?: string }[] }>('/v1/images/generations', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...(key.trim() ? { Authorization: 'Bearer ' + key.trim() } : {}) },
+        headers: chatHeaders(key),
         signal: AbortSignal.timeout(900000),
         body: JSON.stringify({ model, prompt: prompt.trim(), size: w + 'x' + h, n: 1, steps, seed: actualSeed, response_format: 'b64_json' }),
       })
@@ -637,7 +642,8 @@ export function Studio({ colab }: { colab: Colab }) {
   }
 
   return <div className="scroll-module">
-    <div className="module-inner">
+    <div className="module-inner studio-module">
+      <PageHeader title="Colab 算力" />
       <ColabComputeBar colab={colab} generating={busy} onGraceChange={setWatchdogInGrace} />
 
       <div className="studio-grid">
@@ -702,9 +708,7 @@ export function Studio({ colab }: { colab: Colab }) {
               </div>
             </details>
 
-            {needsKey && <label className="field">网关 Bearer 密钥<input type="password" autoComplete="off" value={key} onChange={event => setKey(event.target.value)} /></label>}
-
-            {formError && <Notice>{formError}</Notice>}
+            {formError && <Notice>{formError}{needsKey && <> · <GatewayKeyLink onNavigate={onNavigate} /></>}</Notice>}
           </form>
 
           <section className="surface canvas-panel">

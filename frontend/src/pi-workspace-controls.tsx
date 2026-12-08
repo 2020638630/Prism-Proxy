@@ -1,4 +1,4 @@
-import { ArrowUp, Check, ChevronRight, FileEdit, FolderOpen, Pencil, Plus, Search, ShieldAlert, Terminal } from 'lucide-react'
+import { ArrowUp, Check, ChevronRight, FileEdit, FolderOpen, Pencil, Search, ShieldAlert, Terminal } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, message } from './api'
@@ -302,11 +302,11 @@ export function WorkspaceBrowserSheet({
   )
 }
 
-const permOptions: readonly { value: WorkspacePermission; label: string }[] = [
-  { value: 'read_only', label: '只读' },
-  { value: 'ask', label: '询问' },
-  { value: 'auto_edit', label: '自动' },
-]
+const permOptions = [
+  { value: 'read_only', label: '只读', title: '允许查看工作区文件，禁止修改。' },
+  { value: 'ask', label: '询问', title: '修改工作区文件前请求批准。' },
+  { value: 'auto_edit', label: '自动', title: '允许自动新建和修改工作区文件。移到回收站等高风险操作仍需批准。' },
+] as const
 
 export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permission, setPermission, gatewayKey, disabled }: {
   workspaces: Workspace[]; selected: string; onSelect: (path: string) => void; onAdd: (workspace: Workspace) => void
@@ -321,25 +321,23 @@ export function WorkspaceControls({ workspaces, selected, onSelect, onAdd, permi
       <div className="model-select-wrap">
         <FolderOpen size={14} aria-hidden="true" />
         <GlassSelect ariaLabel="工作区" disabled={disabled} value={selected} placeholder="选择工作区"
-          emptyText="还没有工作区" emptyAction={{ label: '添加目录…', onClick: () => setShowBrowser(true) }}
+          emptyText="还没有工作区" footerAction={{ label: '添加目录…', onClick: () => setShowBrowser(true) }}
           direction="up" compact onChange={onSelect} options={workspaces.map(item => ({ value: item.path, label: item.name }))} />
       </div>
-      <button type="button" className="btn-ghost-glass" aria-label="选择工作区目录" title="选择工作区目录"
-        disabled={disabled} onClick={() => setShowBrowser(true)}>
-        <Plus size={15} />
-        <span>选择目录</span>
-      </button>
+      {!selected && <span className="micro workspace-selection-hint">请选择工作区后再发送</span>}
       {instructions && <span className="micro" title={`已加载项目规范：${instructions}`}>{instructions}</span>}
     </div>
 
-    <SegmentedTabs
-      compact
-      ariaLabel="工作区权限"
-      options={permOptions}
-      value={permission}
-      onChange={setPermission}
-      disabled={disabled}
-    />
+    <div className="workspace-permissions" data-permission={permission}>
+      <SegmentedTabs
+        compact
+        ariaLabel="工作区权限"
+        options={permOptions}
+        value={permission}
+        onChange={setPermission}
+        disabled={disabled || !selected}
+      />
+    </div>
 
     {showBrowser && (
       <WorkspaceBrowserSheet
