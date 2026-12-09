@@ -395,18 +395,24 @@ def test_only_exact_version_commands_offer_reusable_approval(command):
 def test_command_utf8_output_and_timeout(tmp_path):
     if os.name == "nt":
         command = "Write-Output ('起始' + ('x' * 19000) + '结束')"
-        pause = "Write-Output '开始'; Start-Sleep -Seconds 20"
+        pause = (
+            "[Console]::WriteLine('开始'); "
+            "[Console]::Out.Flush(); "
+            "Start-Sleep -Seconds 30"
+        )
+        timeout = 10
     else:
         command = "printf '起始'; awk 'BEGIN {for(i=0;i<19000;i++)printf \"x\"}'; printf '结束'"
         pause = "printf '开始'; sleep 20"
+        timeout = 5
     result = anyio.run(tools.run_command, tmp_path, command)
     assert result.output.startswith(
         "退出码 0\n起始"
     ) and result.output.rstrip().endswith("结束")
     assert result.returncode == 0 and not result.timed_out
     assert "输出已截断" in result.output
-    waited = anyio.run(tools.run_command, tmp_path, pause, 5)
-    assert waited.output.startswith("命令超时（5 秒）\n开始")
+    waited = anyio.run(tools.run_command, tmp_path, pause, timeout)
+    assert waited.output.startswith(f"命令超时（{timeout} 秒）\n开始")
     assert waited.timed_out and waited.returncode is None
 
 
