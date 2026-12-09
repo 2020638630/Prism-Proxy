@@ -560,10 +560,16 @@ pub fn run() {
         ])
         .setup(|app| {
             let (sender, actions) = mpsc::channel();
+            let app_data = app.path().app_data_dir()?;
+            let config = gateway::normalize_local_path(&app_data)
+                .unwrap_or(app_data)
+                .join("desktop-config.json");
+            let resource_dir = app.path().resource_dir()?;
+            let resources = gateway::normalize_local_path(&resource_dir).unwrap_or(resource_dir);
             app.manage(Desktop {
                 status: Mutex::new(Status::Starting),
-                config: app.path().app_data_dir()?.join("desktop-config.json"),
-                resources: app.path().resource_dir()?,
+                config,
+                resources,
                 route: Mutex::new(HOME),
                 closing: AtomicBool::new(false),
                 can_exit: AtomicBool::new(false),

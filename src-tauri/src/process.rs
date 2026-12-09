@@ -85,7 +85,21 @@ def wait_for_stop():
     if result == 0:
         signal.raise_signal(signal.SIGINT)
 threading.Thread(target=wait_for_stop, daemon=True).start()
-runpy.run_path(os.path.join(program, 'prism_gateway.py'), run_name='__main__')
+try:
+    runpy.run_path(os.path.join(program, 'prism_gateway.py'), run_name='__main__')
+except Exception:
+    try:
+        from pathlib import Path
+        import traceback
+        import local_paths
+        with local_paths.pin_directory(Path(data) / 'logs', create=True) as log_dir:
+            name = 'desktop-startup-' + str(os.getpid()) + '.log'
+            with os.fdopen(log_dir.open_write(name, exclusive=True), 'w', encoding='utf-8') as stream:
+                stream.write(traceback.format_exc())
+                stream.flush()
+    except Exception:
+        pass
+    raise
 "#;
 
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {

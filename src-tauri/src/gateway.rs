@@ -174,10 +174,42 @@ fn readiness(client: &Client) -> Result<(), &'static str> {
     readiness_at(client, ORIGIN)
 }
 
+pub(crate) fn normalize_local_path(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else {
+        return None;
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
+        _ => return None,
+    };
+    let mut normalized = PathBuf::from(format!("{}:\\", char::from(drive).to_ascii_uppercase()));
+    let mut saw_root = false;
+    for component in components {
+        match component {
+            Component::RootDir if !saw_root => saw_root = true,
+            Component::Normal(part) if saw_root => {
+                if part == "."
+                    || part == ".."
+                    || part.encode_wide().any(|unit| {
+                        unit == u16::from(b'/') || unit == u16::from(b'\\') || unit == 0
+                    })
+                {
+                    return None;
+                }
+                normalized.push(part);
+            }
+            _ => return None,
+        }
+    }
+    saw_root.then_some(normalized)
+}
+
 fn local_path(path: &Path) -> bool {
-    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        && path.is_absolute()
-        && !path.components().any(|part| part == Component::ParentDir)
+    normalize_local_path(path).is_some()
 }
 
 fn reparse(metadata: &fs::Metadata) -> bool {
@@ -224,10 +256,13 @@ fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
 }
 
 pub(crate) fn usable_root(path: &Path) -> bool {
+    let Some(path) = normalize_local_path(path) else {
+        return false;
+    };
     [
         "prism_gateway.py",
         r".venv\Scripts\python.exe",
-        "web/dist/index.html",
+        r"web\dist\index.html",
     ]
     .iter()
     .all(|entry| plain_path(&path.join(entry), false))
@@ -253,14 +288,15 @@ pub(crate) struct RootChoice {
 
 impl RootChoice {
     pub(crate) fn data_dir(&self, config: &Path) -> Option<PathBuf> {
-        let root = self.path.as_ref()?;
+        let root = self.path.as_deref().and_then(normalize_local_path)?;
+        let config = normalize_local_path(config)?;
         if self.mode == ProgramMode::Bundled {
             let data = config.parent()?;
             let resources = root.parent()?;
             let overlaps = data
                 .ancestors()
                 .any(|path| path.as_os_str().eq_ignore_ascii_case(resources.as_os_str()));
-            return (local_path(data) && !overlaps).then(|| data.to_path_buf());
+            return (!overlaps).then(|| data.to_path_buf());
         }
         let data =
             if let Some(value) = env::var_os("PRISM_DATA_DIR").filter(|value| !value.is_empty()) {
@@ -268,15 +304,15 @@ impl RootChoice {
             } else if self.mode == ProgramMode::SavedProject {
                 config.parent()?.to_path_buf()
             } else {
-                root.clone()
+                root
             };
-        local_path(&data).then_some(data)
+        normalize_local_path(&data)
     }
 
     fn python(&self) -> Option<PathBuf> {
         let root = self.path.as_ref()?;
         Some(if self.mode == ProgramMode::Bundled {
-            root.parent()?.join("runtime/python.exe")
+            root.parent()?.join("runtime").join("python.exe")
         } else {
             root.join(r".venv\Scripts\python.exe")
         })
@@ -284,14 +320,17 @@ impl RootChoice {
 }
 
 fn usable_bundle(resources: &Path) -> bool {
+    let Some(resources) = normalize_local_path(resources) else {
+        return false;
+    };
     [
-        "app/prism_gateway.py",
-        "app/providers.json",
-        "app/prices.json",
-        "app/web/dist/index.html",
-        "runtime/python.exe",
-        "runtime/python312.dll",
-        "runtime/Lib/os.py",
+        r"app\prism_gateway.py",
+        r"app\providers.json",
+        r"app\prices.json",
+        r"app\web\dist\index.html",
+        r"runtime\python.exe",
+        r"runtime\python312.dll",
+        r"runtime\Lib\os.py",
     ]
     .iter()
     .all(|item| plain_path(&resources.join(item), false))
@@ -309,13 +348,14 @@ pub(crate) fn project_root(config: &Path, resources: &Path) -> RootChoice {
 }
 
 fn saved_root(config: &Path) -> Option<PathBuf> {
-    if !plain_path(config, false) {
+    let config = normalize_local_path(config)?;
+    if !plain_path(&config, false) {
         return None;
     }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(config)
+        .open(&config)
         .ok()?;
     if reparse(&file.metadata().ok()?) {
         return None;
@@ -326,7 +366,7 @@ fn saved_root(config: &Path) -> Option<PathBuf> {
         return None;
     }
     let config: DesktopConfig = serde_json::from_slice(&bytes).ok()?;
-    Some(config.project_root)
+    normalize_local_path(&config.project_root)
 }
 
 fn discover_root(
@@ -336,37 +376,43 @@ fn discover_root(
     development_exe: Option<&Path>,
 ) -> RootChoice {
     if let Some(path) = explicit {
-        let usable = usable_root(&path);
+        let normalized = normalize_local_path(&path).filter(|candidate| usable_root(candidate));
         return RootChoice {
-            source: if usable {
+            source: if normalized.is_some() {
                 "环境变量 PRISM_DESKTOP_ROOT"
             } else {
                 "环境变量 PRISM_DESKTOP_ROOT 无效"
             },
-            path: usable.then_some(path),
+            path: normalized,
             mode: ProgramMode::Project,
         };
     }
-    if let Some(path) = saved_root(config).filter(|path| usable_root(path)) {
-        return RootChoice {
-            path: Some(path),
-            source: "桌面已保存目录",
-            mode: ProgramMode::SavedProject,
-        };
+    if let Some(config) = normalize_local_path(config) {
+        if let Some(path) = saved_root(&config).filter(|path| usable_root(path)) {
+            return RootChoice {
+                path: Some(path),
+                source: "桌面已保存目录",
+                mode: ProgramMode::SavedProject,
+            };
+        }
     }
-    if usable_bundle(resources) {
-        return RootChoice {
-            path: Some(resources.join("app")),
-            source: "内置独立运行时",
-            mode: ProgramMode::Bundled,
-        };
+    if let Some(resources) = normalize_local_path(resources) {
+        if usable_bundle(&resources) {
+            return RootChoice {
+                path: Some(resources.join("app")),
+                source: "内置独立运行时",
+                mode: ProgramMode::Bundled,
+            };
+        }
     }
     // Preserve source-tree development builds without an assembled bundle.
-    let path = development_exe.and_then(|exe| {
-        exe.ancestors()
-            .find(|path| usable_root(path))
-            .map(Path::to_path_buf)
-    });
+    let path = development_exe
+        .and_then(normalize_local_path)
+        .and_then(|exe| {
+            exe.ancestors()
+                .find(|path| usable_root(path))
+                .map(Path::to_path_buf)
+        });
     let source = if path.is_some() {
         "程序位置自动检测"
     } else {
@@ -380,7 +426,19 @@ fn discover_root(
 }
 
 pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
-    if !usable_root(&root) || !local_path(config) {
+    let Some(config) = normalize_local_path(config) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid project or config location",
+        ));
+    };
+    let Some(root) = normalize_local_path(&root) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid project or config location",
+        ));
+    };
+    if !usable_root(&root) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid project or config location",
@@ -393,7 +451,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     let _ancestors = pin_directory(existing.ok_or(io::ErrorKind::InvalidInput)?)?;
     fs::create_dir_all(directory)?;
     let _directory = pin_directory(directory)?;
-    if fs::symlink_metadata(config).is_ok_and(|meta| reparse(&meta) || !meta.is_file()) {
+    if fs::symlink_metadata(&config).is_ok_and(|meta| reparse(&meta) || !meta.is_file()) {
         return Err(io::Error::other("unsafe desktop config path"));
     }
     let content = serde_json::to_vec(&DesktopConfig { project_root: root })?;
@@ -422,7 +480,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
                 .collect::<Vec<_>>()
         };
         let source = wide(&temporary);
-        let destination = wide(config);
+        let destination = wide(&config);
         // The two names are local and in the same checked data directory.
         if unsafe {
             MoveFileExW(
@@ -444,6 +502,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
 }
 
 pub(crate) fn with_logs_dir<T>(data: &Path, open: impl FnOnce(&Path) -> T) -> Option<T> {
+    let data = normalize_local_path(data)?;
     let path = data.join("logs");
     let _pinned = pin_directory(&path).ok()?;
     Some(open(&path))
@@ -584,7 +643,7 @@ mod tests {
     fn discovery_prefers_explicit_then_saved_then_complete_bundle() {
         let directory = env::temp_dir().join(format!("prism-discovery-{}", std::process::id()));
         let resources = directory.join("resources");
-        let config = directory.join("app-data/desktop-config.json");
+        let config = directory.join("app-data").join("desktop-config.json");
         let dev = directory.join("project");
         let files = [
             "app/prism_gateway.py",
@@ -612,13 +671,33 @@ mod tests {
 
         let bundled = discover_root(&config, &resources, None, Some(&dev.join("prism.exe")));
         assert_eq!(bundled.mode, ProgramMode::Bundled);
-        assert_eq!(bundled.python(), Some(resources.join("runtime/python.exe")));
+        assert_eq!(
+            bundled.python(),
+            Some(resources.join("runtime").join("python.exe"))
+        );
         assert_eq!(
             bundled.data_dir(&config),
             config.parent().map(Path::to_path_buf)
         );
         assert!(bundled
             .data_dir(&resources.join("data/desktop-config.json"))
+            .is_none());
+
+        let verbatim_resources = fs::canonicalize(&resources).unwrap();
+        let verbatim_config = PathBuf::from(format!(r"\\?\{}", config.display()));
+        let bundled_verbatim = discover_root(&verbatim_config, &verbatim_resources, None, None);
+        assert_eq!(bundled_verbatim.mode, ProgramMode::Bundled);
+        assert_eq!(bundled_verbatim.path, Some(resources.join("app")));
+        assert_eq!(
+            bundled_verbatim.python(),
+            Some(resources.join("runtime").join("python.exe"))
+        );
+        assert_eq!(
+            bundled_verbatim.data_dir(&verbatim_config),
+            config.parent().map(Path::to_path_buf)
+        );
+        assert!(bundled_verbatim
+            .data_dir(&verbatim_resources.join("data").join("desktop-config.json"))
             .is_none());
         save_root(&config, dev.clone()).unwrap();
         assert_eq!(
@@ -637,6 +716,38 @@ mod tests {
         fs::remove_file(resources.join("runtime/python.exe")).unwrap();
         assert!(!usable_bundle(&resources));
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn normalizes_verbatim_disk_and_rejects_unsafe_prefixes() {
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\E:\cnooc\prism")),
+            Some(PathBuf::from(r"E:\cnooc\prism"))
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"\\?\e:\")),
+            Some(PathBuf::from(r"E:\"))
+        );
+        assert_eq!(
+            normalize_local_path(Path::new(r"D:\Prism\app")),
+            Some(PathBuf::from(r"D:\Prism\app"))
+        );
+        for unsafe_path in [
+            r"\\?\E:\a\..\b",
+            r"E:\a\..\b",
+            r"\\?\E:\a\.\b",
+            r"\\?\UNC\server\share\prism",
+            r"\\server\share\prism",
+            r"\\.\C:\prism",
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\prism",
+            r"E:relative",
+        ] {
+            assert_eq!(
+                normalize_local_path(Path::new(unsafe_path)),
+                None,
+                "{unsafe_path}"
+            );
+        }
     }
 
     #[test]
