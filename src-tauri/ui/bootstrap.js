@@ -8,6 +8,7 @@ const pick = document.getElementById('pick')
 const logs = document.getElementById('logs')
 
 if (runtime) {
+  if (navigator.platform.startsWith('Mac')) document.documentElement.dataset.platform = 'macos'
   const { invoke } = runtime.core
   const nativeWindow = runtime.window.getCurrentWindow()
   let current

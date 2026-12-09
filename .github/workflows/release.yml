@@ -1,4 +1,4 @@
-name: Windows desktop release
+name: Desktop release
 
 on:
   push:
@@ -69,9 +69,141 @@ jobs:
           path: ${{ runner.temp }}/prism-windows-x64/
           if-no-files-found: error
 
+  build-macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MAC_TARGET: aarch64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: arm64
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Check release version and build web console
+        shell: bash
+        run: |
+          test "$(uname -m)" = arm64
+          version=$(python -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::The Git tag must match v$version"
+            exit 1
+          fi
+          rustup target add "$MAC_TARGET"
+          npm --prefix frontend ci
+          npm --prefix frontend run build
+      - name: Assemble and test standalone runtime
+        run: python -I -B tools/bundle_runtime.py --target "$MAC_TARGET"
+      - name: Bundle the macOS app
+        run: npx --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci --target "$MAC_TARGET" --bundles app -- --locked
+      - name: Restore runtime links and smoke test the bundled resources
+        shell: bash
+        run: |
+          resources="src-tauri/target/$MAC_TARGET/release/bundle/macos/Prism.app/Contents/Resources"
+          test -d "$resources/runtime"
+          # Tauri copies resource files individually. Restore the validated runtime
+          # as a tree so its relative aliases and executable modes are retained.
+          mv "$resources/runtime" "$RUNNER_TEMP/prism-tauri-runtime"
+          ditto src-tauri/runtime-bundle/runtime "$resources/runtime"
+          python -B - "$resources" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          from tempfile import TemporaryDirectory
+          from tools import bundle_runtime
+          resources = Path(sys.argv[1]).resolve()
+          manifest = json.loads((resources / "runtime-manifest.json").read_text())
+          assert manifest["target"] == bundle_runtime.MAC_ARM
+          for link, target in manifest["symlinks"].items():
+              assert os.readlink(resources / link) == target
+          with TemporaryDirectory() as directory:
+              bundle_runtime.smoke_test(
+                  resources, manifest["frontend_entries"], Path(directory).resolve(), manifest["target"]
+              )
+          PY
+      - name: Sign or prepare community build, then create DMG
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          version=$(python -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          app="src-tauri/target/$MAC_TARGET/release/bundle/macos/Prism.app"
+          artifacts="$RUNNER_TEMP/prism-macos-arm64"
+          stage=$(mktemp -d)
+          _prism_keychain=""
+          trap 'if [[ -n "$_prism_keychain" ]]; then security delete-keychain "$_prism_keychain" || true; fi' EXIT
+          mkdir -p "$artifacts"
+          label="Prism_${version}_arm64"
+          if [[ -n "$APPLE_CERTIFICATE" && -n "$APPLE_CERTIFICATE_PASSWORD" && -n "$APPLE_SIGNING_IDENTITY" && -n "$APPLE_ID" && -n "$APPLE_PASSWORD" && -n "$APPLE_TEAM_ID" ]]; then
+            keychain_password=$(openssl rand -hex 24)
+            _prism_keychain="$stage/prism-signing.keychain-db"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$stage/prism.p12"
+            security create-keychain -p "$keychain_password" "$_prism_keychain"
+            security set-keychain-settings -lut 3600 "$_prism_keychain"
+            security unlock-keychain -p "$keychain_password" "$_prism_keychain"
+            security import "$stage/prism.p12" -k "$_prism_keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$_prism_keychain"
+            rm "$stage/prism.p12"
+            sign=(codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" --keychain "$_prism_keychain")
+            mode=(--options runtime)
+            notarize=(xcrun notarytool submit --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait)
+          else
+            echo "::notice::Apple notarization credentials are incomplete. Building an ad-hoc signed community release."
+            label="${label}_unnotarized"
+            sign=(codesign --force --sign -)
+            mode=()
+            notarize=()
+          fi
+          find "$app/Contents/Resources/runtime" -type f -print0 > "$stage/runtime-files"
+          while IFS= read -r -d '' file; do
+            kind=$(file -b "$file")
+            if [[ "$kind" == *Mach-O* ]]; then
+              "${sign[@]}" "${mode[@]}" "$file"
+            fi
+          done < "$stage/runtime-files"
+          "${sign[@]}" "${mode[@]}" "$app"
+          codesign --verify --deep --strict "$app"
+          if (("${#notarize[@]}")); then
+            ditto -c -k --keepParent "$app" "$stage/notarize.zip"
+            "${notarize[@]}" "$stage/notarize.zip"
+            xcrun stapler staple "$app"
+            xcrun stapler validate "$app"
+          fi
+          ditto -c -k --keepParent "$app" "$artifacts/$label.app.zip"
+          mkdir "$stage/dmg"
+          ditto "$app" "$stage/dmg/Prism.app"
+          ln -s /Applications "$stage/dmg/Applications"
+          dmg="$artifacts/$label.dmg"
+          hdiutil create -volname Prism -fs HFS+ -format UDZO -srcfolder "$stage/dmg" "$dmg"
+          if (("${#notarize[@]}")); then
+            "${sign[@]}" "$dmg"
+            "${notarize[@]}" "$dmg"
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+          fi
+          cd "$artifacts"
+          test -s "$label.app.zip" && test -s "$label.dmg"
+          shasum -a 256 "$label.app.zip" "$label.dmg" | tee SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-macos-arm64
+          path: ${{ runner.temp }}/prism-macos-arm64/
+          if-no-files-found: error
+
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build-windows
+    needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -79,13 +211,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: prism-windows-x64
-          path: artifacts
-      - name: Verify checksums and publish tagged build
+          path: artifacts/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: prism-macos-arm64
+          path: artifacts/macos
+      - name: Verify checksums and publish both platforms
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         working-directory: artifacts
         run: |
-          sha256sum --check SHA256SUMS.txt
+          (cd windows && sha256sum --check SHA256SUMS.txt)
+          (cd macos && sha256sum --check SHA256SUMS.txt)
+          cat windows/SHA256SUMS.txt macos/SHA256SUMS.txt > SHA256SUMS.txt
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes ./*.exe SHA256SUMS.txt
+            --verify-tag --generate-notes windows/*.exe macos/*.app.zip macos/*.dmg SHA256SUMS.txt

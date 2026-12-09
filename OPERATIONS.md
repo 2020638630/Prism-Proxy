@@ -171,4 +171,47 @@ $entries | ForEach-Object {
 
 可在公开发布页、许可证和构建流程准备好后，向 SignPath Foundation 申请免费 OSS 签名，提交项目地址、发行下载地址及构建与签名说明。获批后，将签名纳入发布流程并对签名后的文件重新计算 SHA-256。可信签名能显示发布者并积累信誉，SmartScreen 对新二进制仍可能提示。见 [SignPath OSS 条件](https://signpath.org/terms) 和 [Microsoft SmartScreen 信誉说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation)。
 
-当前发布目标为 Windows x64。后续 Windows ARM64 需要独立锁定原生 CPython 与依赖轮子，使用 ARM64 MSVC 目标构建，并在 ARM64 Windows 上验收安装、启动、退出和升级。
+Windows 发布目标为 x64。后续 Windows ARM64 需要独立锁定原生 CPython 与依赖轮子，使用 ARM64 MSVC 目标构建，并在 ARM64 Windows 上验收安装、启动、退出和升级。
+
+## macOS 桌面端
+
+Apple Silicon 发布使用原生 arm64 的独立运行时。应用先识别 4000 端口上已运行的外部 Prism，随后查找 `PRISM_DESKTOP_ROOT`、引导页存储的开发目录和内置资源。开发目录需包含真实文件 `.venv/bin/python3` 或 `.venv/bin/python3.12`，不接受符号链接，可用 `python3.12 -m venv --copies .venv` 创建。安装版程序位于应用资源目录，用户配置、账本和日志位于 `~/Library/Application Support/io.prismproxy.desktop/`。关闭窗口或按 ⌘W 收起主窗，点击 Dock 恢复，⌘Q 退出并清理托管的网关进程组。已有外部网关会保留。
+
+### 原生构建与发布
+
+构建机需要 Xcode Command Line Tools、原生 Rust、Python 3.12 和 Node 22。Apple Silicon 可在仓库根目录执行以下命令。预览已有服务时，前端输出到临时目录。
+
+```bash
+dist=$(mktemp -d)
+npm --prefix frontend ci
+npm --prefix frontend run build -- --outDir "$dist" --emptyOutDir
+python3.12 -I -B tools/bundle_runtime.py --target aarch64-apple-darwin --web-dist "$dist"
+cargo check --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+```
+
+在 Intel Mac 上可将打包目标替换为 `x86_64-apple-darwin`，仍需使用该架构的原生开发环境。两种 CPython 归档和轮子均锁定 SHA-256。Intel 使用 PyPI 提供的 `cryptography 48.0.1` 通用轮子。当前 CI 发布 Apple Silicon 产物，Intel 原生启动需独立复验。 [CPython 发布页](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026) [Intel 使用的 PyPI 轮子](https://pypi.org/project/cryptography/48.0.1/#files)
+
+生成可分发包以 `.github/workflows/release.yml` 的 macOS 步骤为准。它构建 Tauri `.app`，复制保留相对软链的内置运行时，复验应用资源，再签名并生成 DMG 与应用 ZIP。手动触发只上传 Actions 工件。版本匹配的标签需两个平台均通过才发布到同一个 Release。
+
+若需要公证，在仓库 Actions Secrets 配置 `APPLE_CERTIFICATE`（Base64 编码的 Developer ID Application P12）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（证书标识）、`APPLE_ID`、`APPLE_PASSWORD`（App 专用密码）和 `APPLE_TEAM_ID`。公证模式为运行时 Mach-O 文件和外层应用重新签名，再公证并验证应用与 DMG 的装订票据。凭据不全时，流水线生成带 `_unnotarized` 后缀的 ad-hoc 签名社区构建。 [Apple 公证文档](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
+
+### 下载校验与首次打开
+
+```bash
+shasum -a 256 Prism_1.1.0_arm64*.dmg
+```
+
+将输出与同一发布的 `SHA256SUMS.txt` 对应行比较。打开 DMG 并将 Prism 拖入「应用程序」。确认签名状态和来源后，社区包可以在「系统设置 → 隐私与安全性」选择「仍要打开」。也可对已核验且信任的这一个安装副本运行以下命令，再重新打开应用。
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Prism.app
+```
+
+### Mac 真机验收
+
+1. 在干净 Apple Silicon Mac 上安装，验证内置 Python 启动、`/healthz`、看板和静态资源，以及数据与日志写入用户目录。
+2. 启动前占用 4000 端口，分别验证外部 Prism 复用和非 Prism 进程的错误提示。退出应用后核对外部进程仍在。
+3. 验证引导页重试、目录选择和 Finder 打开日志，并从控制台复验这些引导命令不可调用。
+4. 验证窗口交通灯、浅色、深色、强对比度、⌘C/V/X/A/Z、⌘W、⌘Q、Dock 恢复和模板托盘。确认退出后托管网关及同组子进程均结束。
+5. 对公证包分别核验应用和 DMG 的 `xcrun stapler validate`，并检查安装后的 Gatekeeper 首次打开行为。

@@ -111,3 +111,21 @@ jobs:
 
       - name: 桌面端单元测试
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+
+
+  macos-desktop:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check macOS Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+
+      - name: Check macOS Tauri
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml
+
+      - name: Test macOS Tauri
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml

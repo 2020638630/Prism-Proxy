@@ -2,11 +2,7 @@ use std::{
     env, fs,
     io::{self, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
-    os::windows::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -19,6 +15,23 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+#[cfg(unix)]
+use std::{
+    ffi::CString,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
+};
+#[cfg(windows)]
+use std::{
+    os::windows::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
+    path::{Component, Prefix},
+};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     MoveFileExW, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
@@ -174,6 +187,7 @@ fn readiness(client: &Client) -> Result<(), &'static str> {
     readiness_at(client, ORIGIN)
 }
 
+#[cfg(windows)]
 pub(crate) fn normalize_local_path(path: &Path) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
@@ -212,10 +226,12 @@ fn local_path(path: &Path) -> bool {
     normalize_local_path(path).is_some()
 }
 
+#[cfg(windows)]
 fn reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
+#[cfg(windows)]
 fn plain_path(path: &Path, directory: bool) -> bool {
     local_path(path)
         && path.ancestors().enumerate().all(|(index, component)| {
@@ -230,6 +246,7 @@ fn plain_path(path: &Path, directory: bool) -> bool {
         })
 }
 
+#[cfg(windows)]
 fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
     if !local_path(path) {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -255,17 +272,34 @@ fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
         .collect()
 }
 
+#[cfg(windows)]
+const PROJECT_PYTHON: &[&str] = &[r".venv\Scripts\python.exe"];
+#[cfg(unix)]
+const PROJECT_PYTHON: &[&str] = &[".venv/bin/python3", ".venv/bin/python3.12"];
+#[cfg(windows)]
+const BUNDLE_PYTHON: &str = "runtime/python.exe";
+#[cfg(unix)]
+const BUNDLE_PYTHON: &str = "runtime/bin/python3.12";
+#[cfg(windows)]
+const BUNDLE_SUPPORT: &[&str] = &["runtime/python312.dll", "runtime/Lib/os.py"];
+#[cfg(unix)]
+const BUNDLE_SUPPORT: &[&str] = &["runtime/lib/python3.12/os.py"];
+
+fn project_python(root: &Path) -> Option<PathBuf> {
+    PROJECT_PYTHON
+        .iter()
+        .map(|name| root.join(name))
+        .find(|path| plain_executable(path))
+}
+
 pub(crate) fn usable_root(path: &Path) -> bool {
     let Some(path) = normalize_local_path(path) else {
         return false;
     };
-    [
-        "prism_gateway.py",
-        r".venv\Scripts\python.exe",
-        r"web\dist\index.html",
-    ]
-    .iter()
-    .all(|entry| plain_path(&path.join(entry), false))
+    project_python(&path).is_some()
+        && ["prism_gateway.py", "web/dist/index.html"]
+            .iter()
+            .all(|entry| plain_path(&path.join(entry), false))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -293,9 +327,10 @@ impl RootChoice {
         if self.mode == ProgramMode::Bundled {
             let data = config.parent()?;
             let resources = root.parent()?;
-            let overlaps = data
-                .ancestors()
-                .any(|path| path.as_os_str().eq_ignore_ascii_case(resources.as_os_str()));
+            let overlaps = data.ancestors().any(|path| {
+                // Default macOS filesystems are case insensitive too.
+                path.as_os_str().eq_ignore_ascii_case(resources.as_os_str())
+            });
             return (!overlaps).then(|| data.to_path_buf());
         }
         let data =
@@ -311,11 +346,11 @@ impl RootChoice {
 
     fn python(&self) -> Option<PathBuf> {
         let root = self.path.as_ref()?;
-        Some(if self.mode == ProgramMode::Bundled {
-            root.parent()?.join("runtime").join("python.exe")
+        if self.mode == ProgramMode::Bundled {
+            Some(root.parent()?.join(BUNDLE_PYTHON))
         } else {
-            root.join(r".venv\Scripts\python.exe")
-        })
+            project_python(root)
+        }
     }
 }
 
@@ -323,17 +358,16 @@ fn usable_bundle(resources: &Path) -> bool {
     let Some(resources) = normalize_local_path(resources) else {
         return false;
     };
-    [
-        r"app\prism_gateway.py",
-        r"app\providers.json",
-        r"app\prices.json",
-        r"app\web\dist\index.html",
-        r"runtime\python.exe",
-        r"runtime\python312.dll",
-        r"runtime\Lib\os.py",
-    ]
-    .iter()
-    .all(|item| plain_path(&resources.join(item), false))
+    plain_executable(&resources.join(BUNDLE_PYTHON))
+        && [
+            "app/prism_gateway.py",
+            "app/providers.json",
+            "app/prices.json",
+            "app/web/dist/index.html",
+        ]
+        .iter()
+        .chain(BUNDLE_SUPPORT)
+        .all(|item| plain_path(&resources.join(item), false))
 }
 
 pub(crate) fn project_root(config: &Path, resources: &Path) -> RootChoice {
@@ -347,6 +381,7 @@ pub(crate) fn project_root(config: &Path, resources: &Path) -> RootChoice {
     )
 }
 
+#[cfg(windows)]
 fn saved_root(config: &Path) -> Option<PathBuf> {
     let config = normalize_local_path(config)?;
     if !plain_path(&config, false) {
@@ -425,6 +460,7 @@ fn discover_root(
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     let Some(config) = normalize_local_path(config) else {
         return Err(io::Error::new(
@@ -497,6 +533,176 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     });
     if result.is_err() {
         let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+#[cfg(unix)]
+pub(crate) fn normalize_local_path(path: &Path) -> Option<PathBuf> {
+    let raw = path.as_os_str().as_bytes();
+    (raw.starts_with(b"/")
+        && !raw.starts_with(b"//")
+        && !raw.contains(&0)
+        && !raw
+            .split(|byte| *byte == b'/')
+            .any(|part| part == b"." || part == b".."))
+    .then(|| path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn open_at(parent: &fs::File, name: &CString, flags: libc::c_int) -> io::Result<fs::File> {
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn unix_name(name: &std::ffi::OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+#[cfg(unix)]
+fn pin_unix(path: &Path, create: bool) -> io::Result<Vec<fs::File>> {
+    if !local_path(path) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open("/")?;
+    let mut chain = vec![root];
+    for part in path.iter().skip(1) {
+        let name = unix_name(part)?;
+        let parent = chain.last().unwrap();
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY;
+        let next = match open_at(parent, &name, flags) {
+            Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+                if unsafe { libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(error);
+                    }
+                }
+                open_at(parent, &name, flags)?
+            }
+            result => result?,
+        };
+        chain.push(next);
+    }
+    Ok(chain)
+}
+
+#[cfg(unix)]
+fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
+    pin_unix(path, false)
+}
+
+#[cfg(windows)]
+fn plain_executable(path: &Path) -> bool {
+    plain_path(path, false)
+}
+
+#[cfg(unix)]
+fn plain_executable(path: &Path) -> bool {
+    plain_file_metadata(path).is_some_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(unix)]
+fn plain_path(path: &Path, directory: bool) -> bool {
+    if directory {
+        pin_directory(path).is_ok()
+    } else {
+        plain_file_metadata(path).is_some()
+    }
+}
+
+#[cfg(unix)]
+fn plain_file_metadata(path: &Path) -> Option<fs::Metadata> {
+    normalize_local_path(path)?;
+    let parent = pin_directory(path.parent()?).ok()?;
+    let name = unix_name(path.file_name()?).ok()?;
+    let file = open_at(parent.last()?, &name, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some(metadata)
+}
+
+#[cfg(unix)]
+fn saved_root(config: &Path) -> Option<PathBuf> {
+    if !local_path(config) {
+        return None;
+    }
+    let chain = pin_directory(config.parent()?).ok()?;
+    let name = unix_name(config.file_name()?).ok()?;
+    let file = open_at(chain.last()?, &name, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(32769).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 32768 {
+        return None;
+    }
+    let saved: DesktopConfig = serde_json::from_slice(&bytes).ok()?;
+    normalize_local_path(&saved.project_root)
+}
+
+#[cfg(unix)]
+pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
+    if !local_path(config) || !usable_root(&root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let chain = pin_unix(config.parent().ok_or(io::ErrorKind::InvalidInput)?, true)?;
+    let directory = chain.last().unwrap();
+    let name = unix_name(config.file_name().ok_or(io::ErrorKind::InvalidInput)?)?;
+    match open_at(directory, &name, libc::O_RDONLY | libc::O_NONBLOCK) {
+        Ok(file) if file.metadata()?.is_file() => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        _ => return Err(io::Error::other("unsafe desktop config path")),
+    }
+    let content = serde_json::to_vec(&DesktopConfig { project_root: root })?;
+    if content.len() > 32768 {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(io::Error::other)?
+        .as_nanos();
+    let pending = CString::new(format!(
+        ".desktop-config-{}-{nonce}.tmp",
+        std::process::id()
+    ))
+    .unwrap();
+    let mut file = open_at(
+        directory,
+        &pending,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+    )?;
+    let fd = directory.as_raw_fd();
+    let result = file
+        .write_all(&content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            // Use the held directory descriptor even if the configured pathname is renamed.
+            if unsafe { libc::renameat(fd, pending.as_ptr(), fd, name.as_ptr()) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
+    if result.is_err() {
+        unsafe {
+            libc::unlinkat(fd, pending.as_ptr(), 0);
+        }
     }
     result
 }
@@ -610,25 +816,46 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
+    fn executable_fixture(path: &Path) {
+        fs::write(path, b"test").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
     #[test]
     fn saves_only_usable_roots_and_opens_only_their_logs_folder() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let directory = env::temp_dir().join(format!("prism-desktop-config-{stamp}"));
+        let directory = normalize_local_path(&env::temp_dir().canonicalize().unwrap())
+            .unwrap()
+            .join(format!("prism-desktop-config-{stamp}"));
         let first = directory.join("first");
         let second = directory.join("second");
         let config = directory.join("app-data").join("desktop-config.json");
         for path in [&first, &second] {
-            fs::create_dir_all(path.join(r".venv\Scripts")).unwrap();
+            fs::create_dir_all(path.join(PROJECT_PYTHON[0]).parent().unwrap()).unwrap();
             fs::create_dir_all(path.join("web/dist")).unwrap();
-            fs::write(path.join(r".venv\Scripts\python.exe"), "").unwrap();
+            executable_fixture(&path.join(PROJECT_PYTHON[0]));
             fs::write(path.join("web/dist/index.html"), "").unwrap();
             fs::write(path.join("prism_gateway.py"), "").unwrap();
         }
         save_root(&config, first.clone()).unwrap();
         assert_eq!(saved_root(&config).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            assert_eq!(
+                fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            symlink(&first, directory.join("alias")).unwrap();
+            assert!(!usable_root(&directory.join("alias")));
+            assert!(save_root(&config, directory.join("alias")).is_err());
+            assert!(normalize_local_path(Path::new("/tmp/./prism")).is_none());
+            assert!(normalize_local_path(Path::new("/tmp/../prism")).is_none());
+        }
         save_root(&config, second.clone()).unwrap();
         assert!(save_root(&config, directory.clone()).is_err());
         assert_eq!(saved_root(&config).unwrap(), second);
@@ -641,7 +868,9 @@ mod tests {
 
     #[test]
     fn discovery_prefers_explicit_then_saved_then_complete_bundle() {
-        let directory = env::temp_dir().join(format!("prism-discovery-{}", std::process::id()));
+        let directory = normalize_local_path(&env::temp_dir().canonicalize().unwrap())
+            .unwrap()
+            .join(format!("prism-discovery-{}", std::process::id()));
         let resources = directory.join("resources");
         let config = directory.join("app-data").join("desktop-config.json");
         let dev = directory.join("project");
@@ -650,31 +879,26 @@ mod tests {
             "app/providers.json",
             "app/prices.json",
             "app/web/dist/index.html",
-            "runtime/python.exe",
-            "runtime/python312.dll",
-            "runtime/Lib/os.py",
+            BUNDLE_PYTHON,
         ];
-        for relative in files {
+        for relative in files.into_iter().chain(BUNDLE_SUPPORT.iter().copied()) {
             let file = resources.join(relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, b"test").unwrap();
         }
-        for relative in [
-            "prism_gateway.py",
-            r".venv\Scripts\python.exe",
-            "web/dist/index.html",
-        ] {
+        for relative in ["prism_gateway.py", PROJECT_PYTHON[0], "web/dist/index.html"] {
             let file = dev.join(relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, b"test").unwrap();
         }
 
+        executable_fixture(&resources.join(BUNDLE_PYTHON));
+        executable_fixture(&dev.join(PROJECT_PYTHON[0]));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("python3.12", resources.join("runtime/bin/python3")).unwrap();
         let bundled = discover_root(&config, &resources, None, Some(&dev.join("prism.exe")));
         assert_eq!(bundled.mode, ProgramMode::Bundled);
-        assert_eq!(
-            bundled.python(),
-            Some(resources.join("runtime").join("python.exe"))
-        );
+        assert_eq!(bundled.python(), Some(resources.join(BUNDLE_PYTHON)));
         assert_eq!(
             bundled.data_dir(&config),
             config.parent().map(Path::to_path_buf)
@@ -683,22 +907,25 @@ mod tests {
             .data_dir(&resources.join("data/desktop-config.json"))
             .is_none());
 
-        let verbatim_resources = fs::canonicalize(&resources).unwrap();
-        let verbatim_config = PathBuf::from(format!(r"\\?\{}", config.display()));
-        let bundled_verbatim = discover_root(&verbatim_config, &verbatim_resources, None, None);
-        assert_eq!(bundled_verbatim.mode, ProgramMode::Bundled);
-        assert_eq!(bundled_verbatim.path, Some(resources.join("app")));
-        assert_eq!(
-            bundled_verbatim.python(),
-            Some(resources.join("runtime").join("python.exe"))
-        );
-        assert_eq!(
-            bundled_verbatim.data_dir(&verbatim_config),
-            config.parent().map(Path::to_path_buf)
-        );
-        assert!(bundled_verbatim
-            .data_dir(&verbatim_resources.join("data").join("desktop-config.json"))
-            .is_none());
+        #[cfg(windows)]
+        {
+            let verbatim_resources = fs::canonicalize(&resources).unwrap();
+            let verbatim_config = PathBuf::from(format!(r"\\?\{}", config.display()));
+            let bundled_verbatim = discover_root(&verbatim_config, &verbatim_resources, None, None);
+            assert_eq!(bundled_verbatim.mode, ProgramMode::Bundled);
+            assert_eq!(bundled_verbatim.path, Some(resources.join("app")));
+            assert_eq!(
+                bundled_verbatim.python(),
+                Some(resources.join("runtime").join("python.exe"))
+            );
+            assert_eq!(
+                bundled_verbatim.data_dir(&verbatim_config),
+                config.parent().map(Path::to_path_buf)
+            );
+            assert!(bundled_verbatim
+                .data_dir(&verbatim_resources.join("data").join("desktop-config.json"))
+                .is_none());
+        }
         save_root(&config, dev.clone()).unwrap();
         assert_eq!(
             discover_root(&config, &resources, None, None).mode,
@@ -713,11 +940,12 @@ mod tests {
                 .path
                 .is_none()
         );
-        fs::remove_file(resources.join("runtime/python.exe")).unwrap();
+        fs::remove_file(resources.join(BUNDLE_PYTHON)).unwrap();
         assert!(!usable_bundle(&resources));
         fs::remove_dir_all(directory).unwrap();
     }
 
+    #[cfg(windows)]
     #[test]
     fn normalizes_verbatim_disk_and_rejects_unsafe_prefixes() {
         assert_eq!(

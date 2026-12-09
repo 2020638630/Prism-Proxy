@@ -183,6 +183,7 @@ export function App() {
   useEffect(() => {
     if (!desktop) return
     document.documentElement.dataset.tauri = 'true'
+    if (navigator.platform.startsWith('Mac')) document.documentElement.dataset.platform = 'macos'
     void desktop.core.invoke<string>('desktop_status').then(setDesktopStatus, () => setCaptionError(true))
   }, [desktop])
 

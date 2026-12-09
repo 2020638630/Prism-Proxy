@@ -2313,3 +2313,9 @@ html[data-contrast="high"] .md-pre :is(.hljs-comment, .hljs-string) { font-style
   .workspace-toolbar .workspace-selection-hint { display: inline; white-space: normal; }
   .budget-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+
+/* Only the native macOS overlay uses the left-side caption controls. */
+html[data-tauri="true"][data-platform="macos"] { --caption-safe: 0px; }
+html[data-tauri="true"][data-platform="macos"] .top-bar { padding-left: 78px; }
+html[data-tauri="true"][data-platform="macos"] .desktop-caption { display: none; }

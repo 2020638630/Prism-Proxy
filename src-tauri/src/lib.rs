@@ -2,8 +2,6 @@ mod gateway;
 mod process;
 
 use std::{
-    ffi::OsString,
-    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,6 +12,11 @@ use std::{
 };
 
 use serde::Serialize;
+#[cfg(windows)]
+use std::{
+    ffi::OsString,
+    os::windows::ffi::{OsStrExt, OsStringExt},
+};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent},
@@ -23,6 +26,7 @@ use tauri::{
     WindowEvent,
 };
 use tauri_plugin_window_state::StateFlags;
+#[cfg(windows)]
 use windows::{
     core::PCWSTR,
     Win32::{
@@ -117,7 +121,12 @@ fn bootstrap_url(url: &Url) -> bool {
 }
 
 fn bootstrap_address() -> Url {
-    Url::parse("http://tauri.localhost/index.html").expect("valid bundled bootstrap page")
+    let url = if cfg!(windows) {
+        "http://tauri.localhost/index.html"
+    } else {
+        "tauri://localhost/index.html"
+    };
+    Url::parse(url).expect("valid bundled bootstrap page")
 }
 
 fn show(window: &WebviewWindow) {
@@ -216,19 +225,23 @@ fn retry_gateway(
     Ok(())
 }
 
+#[cfg(windows)]
 struct ComApartment;
+#[cfg(windows)]
 impl ComApartment {
     fn enter() -> windows::core::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         Ok(Self)
     }
 }
+#[cfg(windows)]
 impl Drop for ComApartment {
     fn drop(&mut self) {
         unsafe { CoUninitialize() };
     }
 }
 
+#[cfg(windows)]
 fn select_project(owner: isize) -> windows::core::Result<Option<PathBuf>> {
     let _com = ComApartment::enter()?;
     // The OS returns a filesystem-only folder and allocates its path.
@@ -254,11 +267,18 @@ fn select_project(owner: isize) -> windows::core::Result<Option<PathBuf>> {
 #[tauri::command]
 async fn pick_prism_root(window: WebviewWindow) -> Result<bool, &'static str> {
     validate_bootstrap(&window)?;
-    let owner = window.hwnd().map_err(|_| "无法获取目录选择器窗口。")?.0 as isize;
-    let selected = tauri::async_runtime::spawn_blocking(move || select_project(owner))
-        .await
-        .map_err(|_| "无法打开目录选择器。")?
-        .map_err(|_| "目录选择器未能完成。")?;
+    #[cfg(windows)]
+    let selected = {
+        let owner = window.hwnd().map_err(|_| "无法获取目录选择器窗口。")?.0 as isize;
+        tauri::async_runtime::spawn_blocking(move || select_project(owner))
+            .await
+            .map_err(|_| "无法打开目录选择器。")?
+            .map_err(|_| "目录选择器未能完成。")?
+    };
+    #[cfg(target_os = "macos")]
+    let selected = on_main(&window, select_project).await?;
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let selected: Option<PathBuf> = None;
     validate_bootstrap(&window)?;
     let Some(path) = selected else {
         return Ok(false);
@@ -271,6 +291,7 @@ async fn pick_prism_root(window: WebviewWindow) -> Result<bool, &'static str> {
     Ok(true)
 }
 
+#[cfg(windows)]
 fn show_folder(path: &Path) -> windows::core::Result<()> {
     let _com = ComApartment::enter()?;
     let name = path
@@ -288,6 +309,60 @@ fn show_folder(path: &Path) -> windows::core::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn prism_choose_directory() -> *mut libc::c_char;
+    fn prism_show_directory(path: *const libc::c_char) -> libc::c_int;
+}
+
+#[cfg(target_os = "macos")]
+async fn on_main<T: Send + 'static>(
+    window: &WebviewWindow,
+    operation: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, &'static str> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            let _ = tx.send(operation());
+        })
+        .map_err(|_| "无法打开本机窗口。")?;
+    tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|_| "本机窗口操作中断。")?
+        .map_err(|_| "本机窗口操作中断。")
+}
+
+#[cfg(target_os = "macos")]
+fn select_project() -> Option<PathBuf> {
+    use std::{ffi::CStr, os::unix::ffi::OsStrExt};
+    let raw = unsafe { prism_choose_directory() };
+    if raw.is_null() {
+        return None;
+    }
+    let bytes = unsafe { CStr::from_ptr(raw) };
+    let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes.to_bytes()));
+    unsafe {
+        libc::free(raw.cast());
+    }
+    Some(path)
+}
+
+#[cfg(target_os = "macos")]
+fn show_folder(path: &Path) -> Result<(), ()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| ())?;
+    if unsafe { prism_show_directory(path.as_ptr()) } != 0 {
+        Ok(())
+    } else {
+        Err(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show_folder(_path: &Path) -> Result<(), ()> {
+    Err(())
+}
+
 #[tauri::command]
 async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
     validate_bootstrap(&window)?;
@@ -296,7 +371,7 @@ async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
     let data = choice
         .data_dir(&state.config)
         .ok_or("请先配置有效的 Prism 程序与数据目录。")?;
-    tauri::async_runtime::spawn_blocking(move || {
+    let open = move || {
         gateway::with_logs_dir(&data, show_folder)
             .ok_or_else(|| {
                 format!(
@@ -305,9 +380,13 @@ async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
                 )
             })?
             .map_err(|_| "无法打开日志目录。".into())
-    })
-    .await
-    .map_err(|_| "无法打开日志目录。")?
+    };
+    #[cfg(target_os = "macos")]
+    return on_main(&window, open).await.map_err(str::to_owned)?;
+    #[cfg(not(target_os = "macos"))]
+    tauri::async_runtime::spawn_blocking(open)
+        .await
+        .map_err(|_| "无法打开日志目录。")?
 }
 
 #[tauri::command]
@@ -336,12 +415,19 @@ fn desktop_contrast(window: WebviewWindow, high: bool) -> Result<(), &'static st
     let effects = if high {
         None
     } else {
-        Some(
-            EffectsBuilder::new()
+        Some({
+            #[cfg(windows)]
+            let effects = EffectsBuilder::new()
                 .effect(Effect::Mica)
-                .effect(Effect::Acrylic)
-                .build(),
-        )
+                .effect(Effect::Acrylic);
+            #[cfg(target_os = "macos")]
+            let effects = EffectsBuilder::new()
+                .effect(Effect::UnderWindowBackground)
+                .effect(Effect::Sidebar);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let effects = EffectsBuilder::new();
+            effects.build()
+        })
     };
     window
         .set_effects(effects)
@@ -386,11 +472,6 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip(format!("Prism {BUILD}"))
-        .icon(
-            app.default_window_icon()
-                .expect("bundled Prism icon")
-                .clone(),
-        )
         .on_menu_event(|app, event| match event.id().as_ref() {
             "toggle" => toggle_window(app),
             "chat" => show_route(app, Some("/chat")),
@@ -417,12 +498,58 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
                 show_route(tray.app_handle(), None);
             }
         });
+    #[cfg(not(target_os = "macos"))]
+    let tray = tray.icon(
+        app.default_window_icon()
+            .expect("bundled Prism icon")
+            .clone(),
+    );
+    #[cfg(target_os = "macos")]
+    let tray = tray
+        .icon(tauri::image::Image::from_bytes(include_bytes!(
+            "../icons/tray-macos.png"
+        ))?)
+        .icon_as_template(true);
     Ok(Tray {
         _icon: tray.build(app)?,
         gateway,
         watchdog,
         restart,
     })
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_menu(app: &AppHandle) -> tauri::Result<()> {
+    use tauri::menu::Submenu;
+    let quit = MenuItem::with_id(app, "mac-quit", "退出 Prism", true, Some("CmdOrCtrl+Q"))?;
+    let hide = MenuItem::with_id(app, "mac-close", "关闭窗口", true, Some("CmdOrCtrl+W"))?;
+    let prism = Submenu::with_items(app, "Prism", true, &[&quit])?;
+    let edit = Submenu::with_items(
+        app,
+        "编辑",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    let window = Submenu::with_items(app, "窗口", true, &[&hide])?;
+    app.set_menu(Menu::with_items(app, &[&prism, &edit, &window])?)?;
+    app.on_menu_event(|app, event| match event.id().as_ref() {
+        "mac-quit" => request_exit(app),
+        "mac-close" => {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.hide();
+            }
+        }
+        _ => {}
+    });
+    Ok(())
 }
 
 fn toggle_window(app: &AppHandle) {
@@ -575,16 +702,25 @@ pub fn run() {
                 can_exit: AtomicBool::new(false),
                 actions: sender,
             });
-            let _window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(BOOTSTRAP.into()))
+            let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App(BOOTSTRAP.into()))
                 .title("Prism")
-                .decorations(false)
-                .transparent(true)
+                .transparent(true);
+            #[cfg(windows)]
+            let window = window.decorations(false);
+            #[cfg(target_os = "macos")]
+            let window = window
+                .decorations(true)
+                .title_bar_style(tauri::TitleBarStyle::Overlay)
+                .hidden_title(true);
+            let _window = window
                 .inner_size(1280.0, 840.0)
                 .min_inner_size(960.0, 600.0)
                 .visible(true)
                 .on_navigation(|url| bootstrap_url(url) || console_route(url))
                 .on_new_window(|_, _| NewWindowResponse::Deny)
                 .build()?;
+            #[cfg(target_os = "macos")]
+            install_macos_menu(app.handle())?;
             let tray = tray(app.handle())?;
             let app = app.handle().clone();
             thread::Builder::new()
@@ -604,6 +740,10 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to initialize Prism desktop")
         .run(|app, event| {
+            #[cfg(target_os = "macos")]
+            if let RunEvent::Reopen { .. } = &event {
+                show_route(app, None);
+            }
             if let RunEvent::ExitRequested { api, .. } = event {
                 if let Some(state) = app.try_state::<Desktop>() {
                     if !state.can_exit.load(Ordering::Acquire) {

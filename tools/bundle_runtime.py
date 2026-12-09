@@ -1,4 +1,4 @@
-"""Assemble and smoke-test the pinned Prism Windows x64 runtime."""
+"""Assemble and smoke-test a pinned Prism desktop runtime."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from hashlib import file_digest
 from html.parser import HTMLParser
 import json
 import os
+import platform
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -73,6 +74,111 @@ urllib3==2.8.0 --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475
 uvicorn==0.52.3 --hash=sha256:116af2710dbf47c80f463cd20ee4884b6662f4c9f227d797ddc7279d2fcc2c7c
 websockets==16.1.1 --hash=sha256:b436f6ec4fc3a6b4237c84d3f83170ed2b40bb584222f0ac47a0c8a5921980c7"""
 
+MAC_ARM = "aarch64-apple-darwin"
+MAC_INTEL = "x86_64-apple-darwin"
+MAC_ARCHIVE_SHA256 = {
+    MAC_ARM: "353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e",
+    MAC_INTEL: "37c38fda76fec1fbf310adcbafb7f0d96af13b5511bf8ea954c3aa8eec185734",
+}
+# Replace only platform wheels. Intel uses the last verified compatible universal
+# cryptography wheel; newer releases in the Windows/arm64 lock are arm64-only on macOS.
+MAC_WHEELS = {
+    MAC_ARM: {
+        "cffi": (
+            "2.1.1",
+            "f81b3b8f3d4e343550fa4baa0e479bba9f2d29ce9c2e9b51d1ce1718d7442fcf",
+        ),
+        "charset-normalizer": (
+            "3.5.3",
+            "92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c",
+        ),
+        "cryptography": (
+            "51.0.1",
+            "bd30acaa76c9f3a0037cb2a9250558bf207b98b9fc97dc1322654986f8a789c2",
+        ),
+        "jiter": (
+            "0.19.0",
+            "730b0387fbea21b71b86b6975e20da7a364b04c4428eba0d15e6f0a7b20aa59b",
+        ),
+        "pydantic-core": (
+            "2.46.4",
+            "962ccbab7b642487b1d8b7df90ef677e03134cf1fd8880bf698649b22a69371f",
+        ),
+        "websockets": (
+            "16.1.1",
+            "01fbdcbac298efe19360b94bc0039c8f746f0220ba570f327577bfee81059175",
+        ),
+    },
+    MAC_INTEL: {
+        "cffi": (
+            "2.1.1",
+            "c8c69575568085ba0b1b10c0249d779a214aea6f6522e949a0fc9fb0fcb449d0",
+        ),
+        "charset-normalizer": (
+            "3.5.3",
+            "92bf85ecec3ad6374ae50d870bd1deb34de12bc1158b5fd09036d4c435c6f58c",
+        ),
+        "cryptography": (
+            "48.0.1",
+            "3e4a1a3232eef2e6c732827d5722db29a0cc8b27af2a4d865b094cf954be9ca1",
+        ),
+        "jiter": (
+            "0.19.0",
+            "0282eae10bbccfabcb6001ced6a20abc5e05e26c6316e7729c8fc1510bd3b8e1",
+        ),
+        "pydantic-core": (
+            "2.46.4",
+            "3245406455a5d98187ec35530fd772b1d799b26667980872c8d4614991e2c4a2",
+        ),
+        "websockets": (
+            "16.1.1",
+            "e047dc87ef7ca50f4d309bf775ad4a71711c58556d75d7bd0604b2317f43e94b",
+        ),
+    },
+}
+
+
+def native_target() -> str | None:
+    machine = platform.machine().lower()
+    system = platform.system()
+    if system == "Windows" and machine in {"amd64", "x86_64"}:
+        return TARGET
+    if system == "Darwin":
+        return {"arm64": MAC_ARM, "x86_64": MAC_INTEL}.get(machine)
+    return None
+
+
+def archive_info(target: str) -> tuple[str, str, str]:
+    if target == TARGET:
+        return ARCHIVE, SOURCE, SHA256
+    name = (
+        f"cpython-{PYTHON_VERSION}+{RELEASE_TAG}-{target}-install_only_stripped.tar.gz"
+    )
+    return (
+        name,
+        SOURCE.rsplit("/", 1)[0] + "/" + quote(name),
+        MAC_ARCHIVE_SHA256[target],
+    )
+
+
+def wheel_lock(target: str) -> str:
+    if target == TARGET:
+        return WHEEL_LOCK
+    replacements = MAC_WHEELS[target]
+    entries = []
+    for line in WHEEL_LOCK.splitlines():
+        name = line.split("==", 1)[0]
+        if name in replacements:
+            version, digest = replacements[name]
+            line = f"{name}=={version} --hash=sha256:{digest}"
+        entries.append(line)
+    return "\n".join(entries)
+
+
+def interpreter(runtime: Path, target: str) -> Path:
+    return runtime / ("python.exe" if target == TARGET else "bin/python3.12")
+
+
 APP_MODULES = """
 agent_sessions agent_tools app_paths cache_metrics claude_adapter local_paths
 local_settings mcp_client openai_compat pi_edits pi_recycle pi_runtime
@@ -103,45 +209,95 @@ def plain(path: Path, *, directory=False):
     return info
 
 
-def checked_archive(cache: Path) -> Path:
+def checked_archive(cache: Path, target: str = TARGET) -> Path:
+    name, source, digest = archive_info(target)
     cache.mkdir(parents=True, exist_ok=True)
-    cached = cache / ARCHIVE
+    cached = cache / name
 
     def verify(path):
         plain(path)
         with path.open("rb") as stream:
-            if file_digest(stream, "sha256").hexdigest() != SHA256:
-                raise ValueError(f"SHA-256 mismatch for {ARCHIVE}")
+            if file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError(f"SHA-256 mismatch for {name}")
 
     if cached.exists() or cached.is_symlink():
         verify(cached)
         return cached
 
     with TemporaryDirectory(prefix="prism-download-", dir=cache) as scratch:
-        pending = Path(scratch) / ARCHIVE
-        with urlopen(SOURCE, timeout=30) as response, pending.open("xb") as stream:
+        pending = Path(scratch) / name
+        with urlopen(source, timeout=30) as response, pending.open("xb") as stream:
             shutil.copyfileobj(response, stream)
         verify(pending)
         pending.replace(cached)
     return cached
 
 
-def unpack_runtime(archive: Path, destination: Path) -> None:
-    with tarfile.open(archive, "r:gz") as package:
-        for member in package.getmembers():
-            path = PurePosixPath(member.name)
-            if (
-                not path.parts
-                or path.parts[0] != "python"
-                or any(part in (".", "..") for part in path.parts)
-                or "\\" in member.name
-                or ":" in member.name
-                or not (member.isdir() or member.isfile())
+def runtime_members(package: tarfile.TarFile, *, allow_links: bool):
+    entries = {}
+    for member in package.getmembers():
+        path = PurePosixPath(member.name)
+        if (
+            not path.parts
+            or path.parts[0] != "python"
+            or any(part in (".", "..") for part in member.name.rstrip("/").split("/"))
+            or any(char in member.name for char in ("\\\\", ":", "\\x00"))
+            or path in entries
+            or not (
+                member.isdir() or member.isfile() or (allow_links and member.issym())
+            )
+        ):
+            raise ValueError("Invalid entry in the pinned Python archive")
+        entries[path] = member
+
+    for path, member in entries.items():
+        if any(
+            parent in entries and not entries[parent].isdir() for parent in path.parents
+        ):
+            raise ValueError("Archive entry has a non-directory parent")
+        if not member.issym():
+            continue
+        link = member.linkname
+        if (
+            not link
+            or link.startswith("/")
+            or any(char in link for char in ("\\\\", ":", "\\x00"))
+        ):
+            raise ValueError("Invalid relative link in the pinned Python archive")
+        # Process raw components to reject chains through another symlink even
+        # when a later ".." would hide it from a lexical normalization.
+        destination = path.parent
+        components = link.split("/")
+        for offset, component in enumerate(components):
+            if component == "..":
+                destination = destination.parent
+            elif component not in ("", "."):
+                destination /= component
+            if not destination.parts or destination.parts[0] != "python":
+                raise ValueError("Archive link escapes the runtime")
+            entry = entries.get(destination)
+            if entry is not None and (
+                entry.issym() or (offset + 1 < len(components) and not entry.isdir())
             ):
-                raise ValueError("Invalid entry in the pinned Python archive")
-        package.extractall(destination, filter="data")
-    plain(destination / "python" / "python.exe")
-    (destination / "python").rename(destination / "runtime")
+                raise ValueError(
+                    "Archive link traverses a non-directory or another link"
+                )
+        if destination not in entries:
+            raise ValueError("Archive link target is absent from the runtime")
+    return list(entries.values())
+
+
+def unpack_runtime(archive: Path, destination: Path, target: str = TARGET) -> None:
+    with tarfile.open(archive, "r:gz") as package:
+        members = runtime_members(package, allow_links=target != TARGET)
+        # Package symlinks are validated above and extracted after their targets.
+        ordered = sorted(members, key=lambda member: member.issym())
+        package.extractall(destination, members=ordered, filter="data")
+    runtime = destination / "python"
+    entry = plain(interpreter(runtime, target))
+    if target != TARGET and not entry.st_mode & stat.S_IXUSR:
+        raise ValueError("Packaged Python entry is not executable")
+    runtime.rename(destination / "runtime")
 
 
 class EntryHTML(HTMLParser):
@@ -223,31 +379,37 @@ def clean_environment() -> dict[str, str]:
         "HOMEPATH",
         "PROGRAMDATA",
         "COMPUTERNAME",
+        "HOME",
+        "TMPDIR",
     }
     env = {
         key.upper(): value
         for key, value in os.environ.items()
         if key.upper() in allowed
     }
-    env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
+    if os.name == "nt":
+        env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
+    else:
+        env["PATH"] = "/usr/bin:/bin"
     return env
 
 
 def install_requirements(
-    python: Path, staging: Path, cache: Path, wheelhouse: Path | None
+    python: Path, staging: Path, cache: Path, wheelhouse: Path | None, target: str
 ) -> None:
     direct = {
         line.split("#", 1)[0].strip()
         for line in (REPO / "requirements.txt").read_text(encoding="utf-8").splitlines()
     } - {""}
-    locked = {line.split()[0] for line in WHEEL_LOCK.splitlines() if line.strip()}
+    lock = wheel_lock(target)
+    locked = {line.split()[0] for line in lock.splitlines() if line.strip()}
     if missing := direct - locked:
         raise ValueError(
             "requirements.txt changed; refresh the wheel lock: "
             + ", ".join(sorted(missing))
         )
     lock_file = staging / "requirements-lock.txt"
-    lock_file.write_text(WHEEL_LOCK.strip() + "\n", encoding="utf-8")
+    lock_file.write_text(lock.strip() + "\n", encoding="utf-8")
     env = clean_environment()
     # Neither host pip configuration nor interpreter state can change the lock.
     env["PIP_CONFIG_FILE"] = os.devnull
@@ -286,8 +448,8 @@ def install_requirements(
     subprocess.run([*pip, "check"], cwd=staging, env=env, check=True, timeout=30)
 
 
-def trim_runtime(runtime: Path) -> None:
-    library = runtime / "Lib"
+def trim_runtime(runtime: Path, target: str = TARGET) -> None:
+    library = runtime / ("Lib" if target == TARGET else "lib/python3.12")
     site = library / "site-packages"
     for path in (
         runtime / "include",
@@ -311,6 +473,11 @@ def trim_runtime(runtime: Path) -> None:
             )
         ),
         *(library.glob("turtle*.py")),
+        *((library / "lib-dynload").glob("_test*.so")),
+        *((library / "lib-dynload").glob("_tkinter*.so")),
+        *((runtime / "bin").glob("pip*")),
+        *((runtime / "bin").glob("idle*")),
+        *((runtime / "bin").glob("pydoc*")),
         *(site.glob("pip-*")),
         *(site.glob("setuptools-*")),
         *(site.glob("wheel-*")),
@@ -326,7 +493,9 @@ def trim_runtime(runtime: Path) -> None:
         ),
         site / "distutils-precedence.pth",
     ):
-        if path.is_dir():
+        if path.is_symlink():
+            path.unlink()
+        elif path.is_dir():
             shutil.rmtree(path)
         elif path.is_file():
             path.unlink()
@@ -340,10 +509,10 @@ def trim_runtime(runtime: Path) -> None:
                 (base / file).unlink()
 
 
-def smoke_test(bundle: Path, entries: list[str], scratch: Path) -> None:
+def smoke_test(bundle: Path, entries: list[str], scratch: Path, target: str) -> None:
     runtime = bundle / "runtime"
     app = bundle / "app"
-    python = runtime / "python.exe"
+    python = interpreter(runtime, target)
     env = clean_environment()
     data = scratch / "probe-data"
     env.update(
@@ -433,37 +602,50 @@ def smoke_test(bundle: Path, entries: list[str], scratch: Path) -> None:
             )
         finally:
             child.terminate()
-            child.wait(timeout=10)
+            try:
+                child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
 
 
-def assemble(web_dist: Path, cache: Path, wheelhouse: Path | None) -> None:
-    archive = checked_archive(cache)
+def assemble(web_dist: Path, cache: Path, wheelhouse: Path | None, target: str) -> None:
+    archive = checked_archive(cache, target)
+    source_name, source, digest = archive_info(target)
     with TemporaryDirectory(prefix="runtime-bundle-", dir=OUTPUT.parent) as workspace:
-        scratch = Path(workspace)
+        scratch = Path(workspace).resolve()
         bundle = scratch / "bundle"
         bundle.mkdir()
-        unpack_runtime(archive, bundle)
+        unpack_runtime(archive, bundle, target)
         runtime = bundle / "runtime"
-        install_requirements(runtime / "python.exe", scratch, cache, wheelhouse)
+        install_requirements(
+            interpreter(runtime, target), scratch, cache, wheelhouse, target
+        )
         before = file_size(runtime)
-        trim_runtime(runtime)
+        trim_runtime(runtime, target)
         after = file_size(runtime)
         entries = stage_app(web_dist, bundle / "app")
-        smoke_test(bundle, entries, scratch)
+        smoke_test(bundle, entries, scratch, target)
         manifest = {
             "python": PYTHON_VERSION,
             "release_tag": RELEASE_TAG,
-            "target": TARGET,
-            "source": SOURCE,
-            "source_sha256": SHA256,
+            "target": target,
+            "source_archive": source_name,
+            "source": source,
+            "source_sha256": digest,
             "runtime_before_trim_bytes": before,
             "runtime_bytes": after,
             "app_bytes": file_size(bundle / "app"),
             "frontend_entries": entries,
+            "symlinks": {
+                path.relative_to(bundle).as_posix(): os.readlink(path)
+                for path in sorted(runtime.rglob("*"))
+                if path.is_symlink()
+            },
             "files": sorted(
                 path.relative_to(bundle).as_posix()
                 for path in bundle.rglob("*")
-                if path.is_file()
+                if path.is_file() and not path.is_symlink()
             ),
         }
         (bundle / "manifest.json").write_text(
@@ -496,13 +678,20 @@ def main() -> None:
         type=Path,
         help="Install solely from a directory of locked wheels",
     )
+    target = native_target()
+    parser.add_argument(
+        "--target", choices=(TARGET, *MAC_ARCHIVE_SHA256), default=target
+    )
     args = parser.parse_args()
-    if os.name != "nt":
-        parser.error("This milestone builds Windows x64 only")
+    if target is None or args.target != target:
+        parser.error(
+            "The runtime must be built and smoke-tested on its target OS and architecture"
+        )
     assemble(
         args.web_dist.absolute(),
         args.cache_dir.absolute(),
         args.wheelhouse.absolute() if args.wheelhouse else None,
+        args.target,
     )
 
 
