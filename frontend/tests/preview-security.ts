@@ -87,14 +87,20 @@ async function testConsole() {
   const branchId = '00000000-0000-4000-8000-000000000002'
   const originalTurn = { user: 'Fixture prompt', user_at: 50, reply: 'Original response', reply_at: 60, model: 'mock', thinking: 'Original thought' }
   const turnId = '00000000-0000-4000-8000-000000000005'
-  const change = { undo_id: 'checkpoint-fixture', path: 'fixture.txt', operation: 'edit', diff: '-original\n+changed', undone: false }
-  const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [{ ...originalTurn, turn_id: turnId, changes: [change] }], estimated_context_tokens: 7 }
+  const change = { undo_id: 'checkpoint-fixture', path: 'fixture.txt', operation: 'edit', diff: '--- before\n+++ after\n@@ -6 +6 @@\n-const original = 1\n+const changed = "<img src=' + resource + '>"', undone: false }
+  const created = { undo_id: 'create-fixture', path: 'fixture-new.ts', operation: 'create', diff: 'const number = 10\nexport { number }\n', undone: false }
+  const tools = Array.from({ length: 4 }, (_, index) => ({
+    call_id: 'step-' + index, name: 'read', path: 'file-' + index, status: 'ok', elapsed_ms: 50, preview: 'Step output ' + index,
+  }))
+  const source = { session_id: sourceId, title: 'Sample session', permission: 'read_only', model: 'mock', updated_at: 100, turns: [{ ...originalTurn, turn_id: turnId, changes: [change, created], tools }], estimated_context_tokens: 7 }
   const branch = { ...source, session_id: branchId, title: 'Branch session', turns: [] as (typeof originalTurn)[] }
   let rollbackCalls = 0
   let fallbackRequests = 0
   let statsReads = 0
   let activeGatewayKey = "browser-old-fixture"
   let modelProbe = 0
+  let mcpPreviews = 0
+  let mcpRuns = 0
   const providerFixture = {
     name: 'fixture', models: ['fixture/text'], upstream_models: ['text'], configured: true, enabled: true, kind: 'chat',
     backup_key_count: 2, fallback_models: ['fixture/backup-first', 'fixture/backup-second'],
@@ -139,6 +145,23 @@ async function testConsole() {
     if (path.startsWith('/stats?')) {
       statsReads++
       return fixtureResponse(statsFixture())
+    }
+    if (path === '/local/mcp-servers') return fixtureResponse({ source: 'data', read_only: false, servers: [{ name: 'fixture', risk: 'write', enabled: false }] })
+    if (path === '/local/mcp-servers/fixture/probe-preview') {
+      mcpPreviews++
+      return fixtureResponse({ command: 'C:/fixture/tool.exe', args: ['--list'], cwd: 'C:/fixture/workspace', risk: 'write', revision: 'fixture-revision' })
+    }
+    if (path === '/local/mcp-servers/fixture/probe') {
+      const payload = JSON.parse(String(init?.body))
+      check(payload.revision === 'fixture-revision', 'Probe failed to use the preview revision')
+      mcpRuns++
+      return fixtureResponse({ tools: ['sample_tool'] })
+    }
+    if (path.startsWith('/v1/agent/sessions/search?q=')) {
+      const query = new URL(path, location.origin).searchParams.get('q')
+      if (query === 'sample') return fixtureResponse({ sessions: [{ ...source, snippet: 'Sample session', match_source: 'title' }], truncated: false })
+      if (query === 'unique-body') return fixtureResponse({ sessions: [{ ...longSessions[1], snippet: 'unique-body-' + 'long'.repeat(44), match_source: 'message' }], truncated: true })
+      return fixtureResponse({ sessions: [], truncated: false })
     }
     if (path === '/local/pi-workspace') return fixtureResponse({ name: null, path: null })
     if (path === '/v1/agent/sessions/archived') return fixtureResponse({ sessions: [] })
@@ -191,9 +214,30 @@ async function testConsole() {
     root.render(createElement(App))
     await waitFor(() => location.pathname === '/chat', 'Legacy chat URL did not canonicalize')
     await waitFor(() => rootNode.textContent?.includes('Original response'), 'Stored session did not load')
-    await click(() => button('本轮改动（1 个文件）'), 'Checkpoint entry missing')
+    const timeline = await waitFor(() => rootNode.querySelector<HTMLButtonElement>('.tool-summary'), 'Tool chain summary missing')
+    check(timeline.getAttribute('aria-expanded') === 'false' && !rootNode.textContent?.includes('Step output 0'), 'Long tool chain did not start collapsed')
+    timeline.click()
+    await waitFor(() => rootNode.querySelector('.tool-elapsed')?.textContent === '50 ms', 'Step duration did not render')
+    check(!rootNode.textContent?.includes('Step output 0'), 'Opening the timeline exposed verbose output')
+    timeline.click()
+    const changeOverview = await waitFor(() => rootNode.querySelector('.turn-changes'), 'Turn change overview missing')
+    check(changeOverview.querySelectorAll('li').length === 2, 'Turn overview did not group both changed files')
+    const createdRow = Array.from(changeOverview.querySelectorAll('li')).find(row => row.textContent?.includes(created.path))
+    check(createdRow?.querySelector('[aria-label="新增 2 行"]'), 'New file line count is incorrect')
+    await click(() => button('本轮改动（2 个文件）'), 'Checkpoint entry missing')
     await click(() => document.querySelector('.checkpoint-file summary'), 'Checkpoint file not expandable')
-    await waitFor(() => document.querySelector('.checkpoint-file')?.textContent?.includes('+changed'), 'Per-file diff missing')
+    await waitFor(() => document.querySelector('.checkpoint-file .diff-token')?.textContent === 'const', 'Per-file diff syntax highlighting missing')
+    check(document.querySelector('.checkpoint-file [aria-label="原行 6"]'), 'Old line number missing')
+    check(document.querySelector('.checkpoint-file [aria-label="新行 6"]'), 'New line number missing')
+    check(!document.querySelector('.checkpoint-file img'), 'Diff text became a live HTML element')
+    const split = button('分栏')
+    if (split && split.getBoundingClientRect().width > 0) {
+      split.click()
+      await waitFor(() => document.querySelector('.checkpoint-file .diff-split .diff-pair'), 'Split view did not open')
+      check(getComputedStyle(document.querySelector('.diff-split')!).display !== 'none', 'Split view hidden on a wide drawer')
+    } else {
+      check(document.querySelector('.checkpoint-file .diff-unified'), 'Narrow drawer lost the unified diff')
+    }
     await click(() => button('撤销此文件'), 'Single-file rollback action missing')
     await click(() => button('确认回滚'), 'Rollback confirmation missing')
     await waitFor(() => document.querySelector('[role="dialog"]')?.textContent?.includes('检测到冲突：fixture.txt'), 'Rollback conflict did not retain the file name')
@@ -224,6 +268,18 @@ async function testConsole() {
     const search = rootNode.querySelector<HTMLInputElement>('input[aria-label="搜索会话"]')!
     fill(search, 'missing search fixture')
     await waitFor(() => rootNode.textContent?.includes('没有匹配的会话'), 'Session search did not filter')
+    fill(search, 'unique-body')
+    await waitFor(() => rail.querySelector('.session-snippet')?.textContent?.startsWith('unique-body'), 'Body match did not appear in the rail')
+    for (const [theme, contrast] of [['light', 'normal'], ['dark', 'normal'], ['dark', 'high']]) {
+      document.documentElement.dataset.theme = theme
+      document.documentElement.dataset.contrast = contrast
+      const result = rail.querySelector<HTMLElement>('.rail-project-sessions .session-row')!
+      checkSessionRail(rail, [result])
+      const snippet = result.querySelector<HTMLElement>('.session-snippet')!
+      check(snippet.scrollWidth > snippet.clientWidth && getComputedStyle(snippet).textOverflow === 'ellipsis', 'Long search snippet did not truncate')
+    }
+    document.documentElement.dataset.theme = 'light'
+    document.documentElement.dataset.contrast = 'normal'
     fill(search, 'sample')
     await click(() => rootNode.querySelector('[aria-label="重命名 Sample session"]'), 'Rename action missing')
     const title = await waitFor(() => document.querySelector<HTMLInputElement>('input[aria-label="会话标题"]'), 'Rename dialog missing')
@@ -284,6 +340,20 @@ async function testConsole() {
     await click(() => button('合并所选'), 'Model selection could not be merged')
     const list = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')
     check(list?.value === 'text\nfrom-discovery', 'Discovery did not merge without duplicates')
+    await click(() => document.querySelector('[role="dialog"] [aria-label="关闭"]'), 'Model editor close missing')
+    const mcpTab = await waitFor(() => button('MCP 服务'), 'MCP settings tab missing')
+    mcpTab.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+    await click(() => button('探测工具'), 'MCP probe button missing')
+    const probePath = await waitFor(() => document.querySelector<HTMLInputElement>('[role="dialog"] input'), 'Probe workspace field missing')
+    fill(probePath, 'C:/fixture/workspace')
+    await click(() => button('预览启动命令'), 'MCP launch preview action missing')
+    await waitFor(() => document.querySelector('.mcp-launch')?.textContent?.includes('C:/fixture/tool.exe'), 'MCP launch preview did not show the executable')
+    const launch = document.querySelector('.mcp-launch')!
+    check(launch.textContent?.includes('--list') && launch.textContent?.includes('C:/fixture/workspace'), 'MCP args or working directory missing')
+    check(mcpPreviews === 1 && mcpRuns === 0, 'MCP probe started before confirmation')
+    await click(() => button('确认启动并探测'), 'MCP confirmation button missing')
+    await waitFor(() => document.querySelector('[role="dialog"]')?.textContent?.includes('sample_tool'), 'MCP result missing')
+    check(mcpRuns === 1, 'MCP probe did not run exactly once')
   } finally {
     root.unmount()
     rootNode.remove()

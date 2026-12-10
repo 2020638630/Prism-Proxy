@@ -42,6 +42,10 @@ def usage_dir() -> Path:
     return _path("USAGE_DIR", data_dir() / "data" / "usage")
 
 
+def mcp_servers_file() -> Path:
+    return data_dir() / "mcp_servers.json"
+
+
 def sessions_dir() -> Path:
     return data_dir() / "data" / "agent_sessions"
 

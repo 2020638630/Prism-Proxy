@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { ChevronDown, X } from 'lucide-react'
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
 export function PageHeader({ title, description, actions }: { title: string; description?: string; actions?: ReactNode }) {
   return <header className="page-header">
@@ -185,17 +185,107 @@ export function GlassSelect(props: Omit<Parameters<typeof ChoicePopup>[0], 'sear
   return <ChoicePopup {...props} />
 }
 
-export function DiffBlock({ content }: { content: string }) {
-  const lines = content.split(/\r?\n/)
+type DiffLine = { text: string; kind: 'meta' | 'add' | 'del' | 'context' | 'plain'; old?: number; next?: number }
+type DiffRow = { left?: DiffLine; right?: DiffLine; full?: DiffLine }
+const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/
+
+function diffLines(content: string): DiffLine[] {
+  let old: number | undefined
+  let next: number | undefined
+  return content.replace(/\r?\n$/, '').split(/\r?\n/).map(text => {
+    const header = hunkHeader.exec(text)
+    if (header) {
+      old = Number(header[1])
+      next = Number(header[2])
+      return { text, kind: 'meta' }
+    }
+    if (old === undefined || next === undefined) {
+      return { text, kind: /^(?:---|\+\+\+|diff |index )/.test(text) ? 'meta' : 'plain' }
+    }
+    if (text.startsWith('-')) return { text, kind: 'del', old: old++ }
+    if (text.startsWith('+')) return { text, kind: 'add', next: next++ }
+    if (text.startsWith(' ')) return { text, kind: 'context', old: old++, next: next++ }
+    return { text, kind: 'meta' }
+  })
+}
+
+export function fileDiff(content = '', operation?: string) {
+  if (operation !== 'create' || !content) return content
+  const lines = content.replace(/\r?\n$/, '').split(/\r?\n/)
+  return ['@@ -0,0 +1,' + lines.length + ' @@', ...lines.map(line => '+' + line)].join('\n')
+}
+
+export function diffCounts(content = '') {
+  const lines = diffLines(content)
+  return {
+    added: lines.filter(line => line.kind === 'add').length,
+    removed: lines.filter(line => line.kind === 'del').length,
+  }
+}
+
+function splitDiff(lines: DiffLine[]): DiffRow[] {
+  const rows: DiffRow[] = []
+  let left: DiffLine[] = []
+  let right: DiffLine[] = []
+  function flush() {
+    for (let i = 0; i < Math.max(left.length, right.length); i++) rows.push({ left: left[i], right: right[i] })
+    left = []
+    right = []
+  }
+  for (const line of lines) {
+    if (line.kind === 'add') right.push(line)
+    else if (line.kind === 'del') left.push(line)
+    else {
+      flush()
+      rows.push(line.kind === 'context' ? { left: line, right: line } : { full: line })
+    }
+  }
+  flush()
+  return rows
+}
+
+const diffLexemes = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\/.*$|#.*$|\b(?:class|def|function|const|let|var|public|private|static|return|if|else|import|from|new|interface|type|export|async|await|null|None|true|false)\b|\b\d+(?:\.\d+)?\b)/g
+
+function diffTokens(text: string) {
+  return text.split(diffLexemes).map((piece, i) =>
+    i % 2 ? <span className="diff-token" key={i}>{piece}</span> : piece)
+}
+
+function NumberedDiffLine({ line, side }: { line?: DiffLine; side?: 'old' | 'next' }) {
+  if (!line) return <div className="diff-line diff-empty" aria-hidden="true" />
+  const numbered = line.kind === 'add' || line.kind === 'del' || line.kind === 'context'
+  return <div className={'diff-line diff-numbered is-' + line.kind}>
+    {side !== 'next' && <span className="diff-gutter" aria-label={line.old !== undefined ? '原行 ' + line.old : undefined}>{line.old}</span>}
+    {side !== 'old' && <span className="diff-gutter" aria-label={line.next !== undefined ? '新行 ' + line.next : undefined}>{line.next}</span>}
+    <code>{numbered ? diffTokens(side ? line.text.slice(1) : line.text) : line.text}</code>
+  </div>
+}
+
+export function DiffBlock({ content, interactive = false }: { content: string; interactive?: boolean }) {
+  const [split, setSplit] = useState(false)
+  const lines = useMemo(() => interactive ? diffLines(content) : [], [content, interactive])
+  const isPatch = lines.some(line => line.old !== undefined || line.next !== undefined)
+  if (isPatch) return <div className="diff-interactive">
+    <div className="diff-view-options" aria-label="Diff 视图">
+      <button type="button" className="btn-ghost-glass" aria-pressed={!split} onClick={() => setSplit(false)}>统一</button>
+      <button type="button" className="btn-ghost-glass" aria-pressed={split} onClick={() => setSplit(true)}>分栏</button>
+    </div>
+    <div className="diff-viewer" role="region" aria-label="代码差异">
+      <div className={split ? 'diff-unified diff-narrow' : 'diff-unified'}>
+        {lines.map((line, index) => <NumberedDiffLine key={index} line={line} />)}
+      </div>
+      {split && <div className="diff-split">
+        <div className="diff-pair diff-heading"><span>修改前</span><span>修改后</span></div>
+        {splitDiff(lines).map((row, index) => row.full
+          ? <NumberedDiffLine key={index} line={row.full} />
+          : <div className="diff-pair" key={index}><NumberedDiffLine line={row.left} side="old" /><NumberedDiffLine line={row.right} side="next" /></div>)}
+      </div>}
+    </div>
+  </div>
   return <div className="diff-viewer" role="region" aria-label="代码差异或输出">
-    {lines.map((line, index) => {
+    {content.split(/\r?\n/).map((line, index) => {
       const cls = line.startsWith('@@') || line.startsWith('+++') || line.startsWith('---')
-        ? 'is-meta'
-        : line.startsWith('+')
-          ? 'is-add'
-          : line.startsWith('-')
-            ? 'is-del'
-            : ''
+        ? 'is-meta' : line.startsWith('+') ? 'is-add' : line.startsWith('-') ? 'is-del' : ''
       return <div key={index} className={'diff-line ' + cls}>{line || ' '}</div>
     })}
   </div>

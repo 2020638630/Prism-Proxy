@@ -104,6 +104,10 @@ export function localSettings<T>(path: string, gatewayKey: string, method = 'GET
   })
 }
 
+export type McpServer = { name: string; enabled: boolean; risk: 'write' | 'network' }
+export type McpRegistry = { source: 'data' | 'environment'; read_only: boolean; servers: McpServer[] }
+export const mcpRegistryPath = '/local/mcp-servers'
+
 export interface ProviderKeyState {
   api_key_env?: string | null
   key_configured?: boolean

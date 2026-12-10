@@ -8,6 +8,7 @@ import { GatewayKeyLink, ModelConnectionTest, useGatewayKey } from './model-cont
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
 import { ClientConnections, CustomChannelEditor, GatewaySettingsForm } from './gateway-settings'
+import { McpSettings } from './mcp-settings'
 
 interface FailoverProvider extends Provider, ProviderKeyState {
   custom?: boolean
@@ -25,6 +26,7 @@ const tabs = [
   ['channels', '平台与通道'],
   ['pricing', '模型价格'],
   ['budget', '全局限额'],
+  ['mcp', 'MCP 服务'],
   ['native', '原生模型'],
 ] as const
 
@@ -584,7 +586,7 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
   function refresh() {
     void loadInventory()
     if (tab === 'pricing') void loadPrices()
-    if (tab === 'budget') setRevision(value => value + 1)
+    if (tab === 'budget' || tab === 'mcp') setRevision(value => value + 1)
   }
 
   return <div className="scroll-module">
@@ -618,6 +620,7 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
           {prices ? <Pricing key={model || ''} data={prices} inventory={inventory} reload={loadPrices} model={model} /> :
             !priceError && <div className="panel empty">正在读取价格…</div>}
         </Tabs.Content>
+        <Tabs.Content value="mcp" className="tab-pane-body"><McpSettings key={revision} gatewayKey={gatewayKey} onNavigate={onNavigate} /></Tabs.Content>
         <Tabs.Content value="budget" className="tab-pane-body"><BudgetTab key={revision} /></Tabs.Content>
         <Tabs.Content value="native" className="tab-pane-body">
           {inventoryError && <Notice>{inventoryError}</Notice>}

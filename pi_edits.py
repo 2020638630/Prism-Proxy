@@ -171,15 +171,23 @@ def _delete_snapshot(root, name):
     return (
         target,
         (info.st_dev, info.st_ino, info.st_mtime_ns, hashlib.sha256(content).digest()),
-        len(content),
+        content,
     )
 
 
 def stage_delete(root, session, name):
     if not pi_recycle.supported():
         raise ValueError("当前平台未提供工作区回收站操作。")
-    target, snapshot, size = _delete_snapshot(root, name)
-    return _stage(root, session, name, target, snapshot, None, "", delete_size=size)
+    target, snapshot, content = _delete_snapshot(root, name)
+    proposal = _stage(
+        root, session, name, target, snapshot, None, "", delete_size=len(content)
+    )
+    try:
+        if b"\x00" not in content:
+            proposal["removed_lines"] = len(content.decode("utf-8").splitlines())
+    except UnicodeDecodeError:
+        pass
+    return proposal
 
 
 def _stage(

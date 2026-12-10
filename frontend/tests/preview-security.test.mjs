@@ -108,18 +108,22 @@ try {
     }
   })
   await cdp('Log.enable')
-  await cdp('Page.navigate', { url: 'http://127.0.0.1:' + server.address().port + '/tests/preview-security.html' })
-  const result = await until(async () => {
-    const response = await cdp('Runtime.evaluate', {
-      expression: '({ status: document.body?.dataset.status, text: document.getElementById("result")?.textContent })',
-      returnByValue: true,
+  for (const [width, height] of [[1447, 802], [1024, 755]]) {
+    await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
+    const url = 'http://127.0.0.1:' + server.address().port + '/tests/preview-security.html?viewport=' + width
+    await cdp('Page.navigate', { url })
+    const result = await until(async () => {
+      const response = await cdp('Runtime.evaluate', {
+        expression: '({ url: performance.getEntriesByType("navigation")[0]?.name, status: document.body?.dataset.status, text: document.getElementById("result")?.textContent })',
+        returnByValue: true,
+      })
+      const result = response.result.value
+      return result?.url === url && result.status && result.status !== 'running' && result
     })
-    const result = response.result.value
-    return result?.status && result.status !== 'running' && result
-  })
-  assert.equal(resourceRequests, 0, 'The local probe endpoint received a preview request')
-  assert.equal(result.status, 'passed', result.text + '\n' + consoleErrors.join('\n'))
-  console.log('Preview regression passed with zero requests to the probe endpoint.')
+    assert.equal(resourceRequests, 0, 'The local probe endpoint received a preview request')
+    assert.equal(result.status, 'passed', width + '×' + height + ': ' + result.text + '\\n' + consoleErrors.join('\\n'))
+    console.log('Preview regression passed at ' + width + '×' + height + ' with zero requests to the probe endpoint.')
+  }
 } finally {
   socket?.close()
   if (child && child.exitCode === null) {

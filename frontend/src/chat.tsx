@@ -1,29 +1,44 @@
 import * as AlertDialog from '@radix-ui/react-alert-dialog'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Archive, ArrowUp, Check, ChevronDown, ChevronRight, Code2, Copy, Eye, Download, FileText, FolderOpen, FolderPlus, MessageSquare, Minimize2, Paperclip, Pencil, Pin, Plus, RotateCcw, Search, SlidersHorizontal, Square, Trash2, X } from 'lucide-react'
-import { APIError, api, message, modelColor } from './api'
+import { APIError, api, localSettings, mcpRegistryPath, message, modelColor, type McpRegistry } from './api'
 import { attachmentAccept, attachmentContent, attachmentLimit, readAttachment, type ChatAttachment } from './chat-attachments'
 import { MarkdownMessage, SandboxPreview } from './markdown-view'
 import { MermaidDiagram } from './mermaid-view'
 import { type Inventory, modelPlatforms } from './model-catalog'
 import { chatHeaders, GatewayKeyLink, ModelCombobox, rememberModel, useGatewayKey } from './model-controls'
 import {
-  AutoEditReview, CheckpointReview, EditReview, WorkspaceBrowserSheet, WorkspaceControls,
+  AutoEditReview, CheckpointReview, EditReview, TurnChangeSummary, WorkspaceBrowserSheet, WorkspaceControls,
   normalizeWorkspacePath, removeWorkspaceFromStorage, saveWorkspaceToStorage, savedWorkspaces,
   type AutoEdit, type CheckpointChange, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
 } from './pi-workspace-controls'
-import { DiffBlock, GlassSelect, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
+import { DiffBlock, fileDiff, GlassSelect, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
 
-type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string }
+type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string; elapsed_ms?: number }
 type Turn = { user: string; user_at?: number; turn_id?: string; changes?: CheckpointChange[]; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
 type ChatMode = 'chat' | 'pi' | 'workspace'
 type ArchivedSessionSummary = AgentSessionSummary & { archive_version: string }
 type ArchivedPurgeTarget = Pick<ArchivedSessionSummary, 'session_id' | 'archive_version'>
 
 type AgentSessionSummary = { session_id: string; title: string; model: string; workspace?: string | null; permission: WorkspacePermission; updated_at?: number; created_at?: number; archived_at?: number; pinned?: boolean }
+type SessionMatch = AgentSessionSummary & { match_source: "title" | "workspace" | "message"; snippet: string }
+type SessionSearch = { sessions: SessionMatch[]; truncated: boolean }
+const mcpSelectionKey = 'prism.mcp-session-selection'
+
+function readMcpSelection(): Record<string, string[]> {
+  try {
+    const saved: unknown = JSON.parse(sessionStorage.getItem(mcpSelectionKey) || '{}')
+    if (saved && typeof saved === 'object') {
+      return Object.fromEntries(Object.entries(saved).slice(-50).filter(([id, names]) =>
+        /^[a-f0-9-]{36}$/i.test(id) && Array.isArray(names) && names.length <= 4 &&
+        names.every(name => typeof name === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(name))))
+    }
+  } catch { /* An unavailable or malformed tab cache leaves MCP at its default. */ }
+  return {}
+}
 type AgentSession = AgentSessionSummary & { turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
 type AgentUsage = { prompt_tokens?: number; estimated_context_tokens?: number }
-type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_checkpoint?: CheckpointChange; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
+type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; elapsed_ms?: number; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_checkpoint?: CheckpointChange; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
 
 const agentSessionKey = 'prism.pi-session'
 const effortLabels: Record<string, string> = { low: '低', medium: '中', high: '高', max: '最高' }
@@ -157,7 +172,7 @@ function ToolRuns({ tools, onInspect }: { tools?: ToolRun[]; onInspect: (title: 
   const summarize = tools.length > 3 && tools.every(tool => tool.status !== 'running')
   const ok = tools.filter(tool => tool.status === 'ok').length
   const failed = tools.filter(tool => tool.status === 'error' || tool.status === 'rejected').length
-  return <div className="tool-stack">
+  return <div className={"tool-stack" + (summarize && showAll ? " is-timeline" : "")}>
     {summarize && <button type="button" className="tool-pill tool-summary" aria-expanded={showAll} onClick={() => setShowAll(value => !value)}>
       <ChevronRight size={13} className={showAll ? 'is-turned' : ''} />
       执行了 {tools.length} 个步骤 · {ok} 完成{failed > 0 && ` · ${failed} 失败`}
@@ -182,6 +197,7 @@ function ToolRuns({ tools, onInspect }: { tools?: ToolRun[]; onInspect: (title: 
               </button>
             </div>
           )}
+          {tool.elapsed_ms !== undefined && <span className="micro tabular tool-elapsed">{tool.elapsed_ms < 1000 ? tool.elapsed_ms + " ms" : (tool.elapsed_ms / 1000).toFixed(1) + " s"}</span>}
           <span className="tool-state-badge" data-status={tool.status}>{labels[tool.status] ?? tool.status}</span>
         </div>
         {tool.preview && open && <div className="micro-pill-body">{tool.preview}</div>}
@@ -293,6 +309,10 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   const [sessions, setSessions] = useState<AgentSessionSummary[]>([])
   const [sessionBusy, setSessionBusy] = useState(false)
   const [sessionQuery, setSessionQuery] = useState('')
+  const [search, setSearch] = useState<{ query: string; result?: SessionSearch; error?: string }>()
+  const [mcp, setMcp] = useState<McpRegistry>()
+  const [mcpError, setMcpError] = useState('')
+  const [mcpSelection, setMcpSelection] = useState(readMcpSelection)
   const [renaming, setRenaming] = useState<{ id: string; title: string }>()
   const [replay, setReplay] = useState<{ index: number; editing: boolean; prompt: string }>()
   const [showExport, setShowExport] = useState(false)
@@ -304,6 +324,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   const [drawer, setDrawer] = useState<{ title: string; content: string; source?: string; description?: string; kind?: 'diff' | 'html' | 'mermaid'; proposalId?: string }>()
   const [drawerShowSource, setDrawerShowSource] = useState(false)
   const [checkpointId, setCheckpointId] = useState<string>()
+  const [checkpointPath, setCheckpointPath] = useState<string>()
   const [approvalTarget, setApprovalTarget] = useState<HTMLDivElement | null>(null)
   const [isNarrow, setIsNarrow] = useState(() => window.matchMedia('(max-width: 1080px)').matches)
   const [paramsOpen, setParamsOpen] = useState(false)
@@ -348,11 +369,49 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       .then(result => { setArchivedSessions(result.sessions); setArchivedError('') }, reason => setArchivedError(message(reason)))
   }
 
-  const query = sessionQuery.trim().toLocaleLowerCase()
-  const visibleSessions = useMemo(() => sessions.filter(item =>
-    item.session_id !== pendingArchive?.session.session_id && !archiving.includes(item.session_id) &&
-    (!query || [item.title, item.model, item.workspace].some(value => value?.toLocaleLowerCase().includes(query)))),
-  [sessions, pendingArchive, archiving, query])
+  const query = sessionQuery.trim()
+  const result = search?.query === query ? search.result : undefined
+  const searchError = search?.query === query ? search.error : undefined
+  useEffect(() => {
+    if (!query) return
+    const abort = new AbortController()
+    const timer = window.setTimeout(() => {
+      const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(8000)])
+      void api<SessionSearch>('/v1/agent/sessions/search?q=' + encodeURIComponent(query), { headers: chatHeaders(key), signal })
+        .then(data => { if (!abort.signal.aborted) setSearch({ query, result: data }) },
+          error => { if (!abort.signal.aborted) setSearch({ query, error: message(error) }) })
+    }, 250)
+    return () => { window.clearTimeout(timer); abort.abort() }
+  }, [query, key, sessions])
+
+  useEffect(() => {
+    try { sessionStorage.setItem(mcpSelectionKey, JSON.stringify(mcpSelection)) }
+    catch { /* Per-session selection still works until this page is closed. */ }
+  }, [mcpSelection])
+
+  useEffect(() => {
+    if (!paramsOpen || mode !== 'workspace') return
+    let current = true
+    setMcp(undefined); setMcpError('')
+    void localSettings<McpRegistry>(mcpRegistryPath, key).then(
+      data => {
+        if (!current) return
+        setMcp(data)
+        setMcpSelection(previous => {
+          const selected = previous[sessionId]
+          if (!selected) return previous
+          const valid = selected.filter(name => data.servers.some(server => server.name === name && server.enabled))
+          return valid.length === selected.length ? previous : { ...previous, [sessionId]: valid }
+        })
+      },
+      error => { if (current) setMcpError(message(error)) },
+    )
+    return () => { current = false }
+  }, [paramsOpen, mode, key, sessionId])
+
+  const visibleSessions = useMemo(() => (query ? result?.sessions ?? [] : sessions).filter(item =>
+    item.session_id !== pendingArchive?.session.session_id && !archiving.includes(item.session_id)),
+  [sessions, result, pendingArchive, archiving, query])
   const pinnedSessions = visibleSessions.filter(item => item.pinned)
   const generalSessions = visibleSessions.filter(item => !item.workspace && !item.pinned)
 
@@ -763,6 +822,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
         reasoning_effort, session_id: target.id, workspace: mode === 'workspace',
         workspace_path: mode === 'workspace' ? workspace : undefined,
         workspace_permission: mode === 'workspace' ? workspacePermission : undefined,
+        enabled_mcp_servers: mode === 'workspace' ? mcpSelection[sessionId] : undefined,
       } : { model, messages: [...messages, userMessage(user, outgoingAttachments)], reasoning_effort, stream: true }
       if (mode !== 'chat') sessionStorage.setItem(agentSessionKey, target.id)
       const signal = mode !== 'chat' ? active.signal : AbortSignal.any([active.signal, AbortSignal.timeout(360000)])
@@ -771,7 +831,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
         frame => {
           if (controller.current !== active) return
           if (frame.pi_tool) {
-            const tool = { name: frame.pi_tool, status: frame.status ?? 'running', path: frame.path, reason: frame.reason, preview: frame.preview ?? frame.output, command: frame.command, call_id: frame.call_id }
+            const tool = { name: frame.pi_tool, status: frame.status ?? 'running', path: frame.path, reason: frame.reason, preview: frame.preview ?? frame.output, command: frame.command, call_id: frame.call_id, elapsed_ms: frame.elapsed_ms }
             const previous = tool.call_id ? tools.findIndex(item => item.call_id === tool.call_id) : -1
             if (previous >= 0) tools[previous] = { ...tools[previous], ...tool }
             else tools.push(tool)
@@ -901,6 +961,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   const drawerPending = Boolean(drawerProposalId && !drawerResult && pendingTurn?.edits?.some(edit => edit.id === drawerProposalId))
 
   function sessionRow(item: AgentSessionSummary) {
+    const snippet = result?.sessions.find(hit => hit.session_id === item.session_id)?.snippet
     return <div className="session-row" key={item.session_id}>
       <button type="button" className={'session-item' + (item.session_id === savedSessionId ? ' is-active' : '')}
         disabled={disabled} onClick={() => void selectSession(item.session_id)}>
@@ -908,6 +969,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
         <span className="session-item-meta" title={item.model}>
           {[formatRelativeTime(item.updated_at ?? item.created_at), item.model.split('/').at(-1)].filter(Boolean).join(' · ')}
         </span>
+        {snippet && <span className="session-item-meta session-snippet" title={snippet}>{snippet}</span>}
       </button>
       <div className="session-row-actions">
         <button type="button" className="rail-icon-btn" title="重命名" aria-label={`重命名 ${item.title || item.model}`}
@@ -934,10 +996,13 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       <label className="session-search">
         <Search size={14} aria-hidden="true" />
         <input type="search" placeholder="搜索会话" aria-label="搜索会话"
-          value={sessionQuery} onChange={event => setSessionQuery(event.target.value)} />
+          maxLength={120} value={sessionQuery} onChange={event => { if (event.target.value.trim() !== query) setSearch(undefined); setSessionQuery(event.target.value) }} />
       </label>
       <div className="session-list">
-        {query && !visibleSessions.length && <p className="rail-subempty" role="status">没有匹配的会话</p>}
+        {query && <div className="rail-search-status" role="status">
+          {searchError || (!result ? '正在搜索…' : !visibleSessions.length ? '没有匹配的会话' : '')}
+          {result?.truncated && <span>仅显示搜索范围内的结果</span>}
+        </div>}
         {pinnedSessions.length > 0 && <section className="rail-section" aria-label="置顶会话">
           <div className="rail-section-head"><span className="rail-section-title"><Pin size={12} />置顶</span></div>
           {pinnedSessions.map(sessionRow)}
@@ -1141,13 +1206,19 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
                     actionTarget={proposal.id === drawerProposalId ? approvalTarget : null} />
                 ))}
 
-                {turn.turn_id && Boolean(turn.changes?.length) && (
-                  <button type="button" className="btn-soft-glass checkpoint-entry"
-                    onClick={() => { setDrawer(undefined); setCheckpointId(turn.turn_id) }}
-                    disabled={turn === pendingTurn || Boolean(pendingTurn)}>
-                    本轮改动（{new Set(turn.changes?.map(change => change.path)).size} 个文件）
-                  </button>
-                )}
+                <TurnChangeSummary changes={turn.changes} proposals={turn.edits} outcomes={editOutcomes}
+                  active={turn === pendingTurn}
+                  onReview={turn.turn_id && turn.changes?.length && !pendingTurn ? () => {
+                    setDrawer(undefined); setCheckpointPath(undefined); setCheckpointId(turn.turn_id)
+                  } : undefined}
+                  onFile={(path, checkpoint, proposal) => {
+                    if (checkpoint && turn.turn_id && turn !== pendingTurn) {
+                      setDrawer(undefined); setCheckpointPath(path); setCheckpointId(turn.turn_id)
+                    } else {
+                      const content = checkpoint ? turn.changes?.filter(change => change.path === path).map(change => change.diff).join('\\n') : proposal?.diff
+                      inspect('Diff 审阅 · ' + path, content || '无逐行差异', proposal?.workspace, checkpoint ? undefined : proposal?.id)
+                    }
+                  }} />
                 {turn.auto_edits?.filter(edit => !edit.turn_id).map(edit => (
                   <AutoEditReview key={edit.undo_id} edit={edit} sessionId={sessionId} gatewayKey={key}
                     active={Boolean(pendingTurn)} onUndo={() => setSessionNotice(`已撤销 ${edit.path} 的修改。`)} onInspect={inspect} />
@@ -1238,6 +1309,26 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
                       onChange={setEffort} />
                     {!efforts.length && <span className="micro">当前模型仅支持默认设置</span>}
                   </div>
+                  {mode === 'workspace' && <div className="mcp-choices">
+                    <strong>本会话 MCP 服务</strong>
+                    {mcpError && <span className="micro">{mcpError}</span>}
+                    {!mcp && !mcpError && <span className="micro">正在读取…</span>}
+                    {mcp && !mcp.servers.some(server => server.enabled) && <span className="micro">暂无已启用服务。<button type="button" className="btn-ghost-glass"
+                      onClick={() => onNavigate?.('/model-settings?tab=mcp')}>管理 MCP</button></span>}
+                    {mcp?.servers.filter(server => server.enabled).map(server => {
+                      const selected = mcpSelection[sessionId] ?? (mcp.read_only ? mcp.servers.filter(item => item.enabled).map(item => item.name) : [])
+                      return <label key={server.name} title="启用后，调用仍需逐次审批">
+                        <input type="checkbox" checked={selected.includes(server.name)} onChange={event => {
+                          const next = event.target.checked ? [...selected, server.name] : selected.filter(name => name !== server.name)
+                          setMcpSelection(current => {
+                            const entries = Object.entries(current).filter(([id]) => id !== sessionId)
+                            return Object.fromEntries([...entries, [sessionId, next] as const].slice(-50))
+                          })
+                        }} />
+                        <span>{server.name}</span>
+                      </label>
+                    })}
+                  </div>}
                 </div>}
               </div>
             </div>
@@ -1408,7 +1499,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
     </AlertDialog.Root>
 
     {selectedCheckpoint?.turn_id && selectedCheckpoint.changes && (
-      <CheckpointReview changes={selectedCheckpoint.changes} turnId={selectedCheckpoint.turn_id}
+      <CheckpointReview changes={selectedCheckpoint.changes} turnId={selectedCheckpoint.turn_id} focusPath={checkpointPath}
         sessionId={sessionId} gatewayKey={key} active={Boolean(pendingTurn) || sessionBusy}
         onClose={() => setCheckpointId(undefined)} onRollback={ids => {
           const applied = new Set(ids)
@@ -1452,7 +1543,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
           </div>
         ) : (
           <>
-            <div className="drawer-diff-content"><DiffBlock content={drawer.content} /></div>
+            <div className="drawer-diff-content"><DiffBlock content={drawer.content} interactive /></div>
             {drawerPending && <div className="drawer-approval" ref={setApprovalTarget} />}
             {drawerResult && <div className="drawer-approval"><Notice tone="good">
               {editOutcomeLabels[drawerResult.status] || drawerResult.message || '审批已处理'}

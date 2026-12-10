@@ -2,16 +2,20 @@
 
 from contextlib import ExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path, PureWindowsPath
 import re
 import signal
 import subprocess
+from threading import RLock
 
 import anyio
 
+from app_paths import mcp_servers_file
 from agent_tools import _WindowsJob, _read_bytes, resolve_path
+from local_settings import replace_pinned
 from local_paths import is_plain_directory, is_plain_file, pin_directory
 from sanitizer import Sanitizer
 
@@ -28,6 +32,8 @@ _PATH_KEY = re.compile(
 )
 _COMMAND_KEYS = {"cmd", "command", "executable", "argv", "cwd", "shell"}
 _processes = {}
+_registry_lock = RLock()
+_probe_slot = anyio.CapacityLimiter(1)
 
 
 @dataclass(frozen=True)
@@ -37,6 +43,7 @@ class Server:
     args: tuple[str, ...]
     cwd: Path | None
     risk: str
+    enabled: bool = True
 
 
 @dataclass(frozen=True)
@@ -54,13 +61,21 @@ def _local_file(path, stack):
     return parent
 
 
-def _settings(value):
-    path = Path(value)
-    if not path.is_absolute():
-        raise ValueError("MCP_SERVERS_CONFIG 须为本机绝对路径。")
-    with ExitStack() as stack:
-        parent = _local_file(path, stack)
-        payload = json.loads(_read_bytes(path, _MAX_WIRE, directory=parent))
+def _external_config():
+    return os.getenv("MCP_SERVERS_CONFIG", "").strip()
+
+
+def _read_config(path, *, external=False, directory=None):
+    if not path.is_absolute() or str(path).startswith(("//", chr(92) * 2)):
+        raise ValueError("MCP 配置须为本机绝对路径。")
+    try:
+        with ExitStack() as stack:
+            parent = directory if directory is not None else _local_file(path, stack)
+            payload = json.loads(_read_bytes(path, _MAX_WIRE, directory=parent))
+    except FileNotFoundError:
+        if external:
+            raise
+        return {}
     servers = payload.get("mcpServers") if isinstance(payload, dict) else None
     if (
         not isinstance(servers, dict)
@@ -68,40 +83,219 @@ def _settings(value):
         or set(payload) != {"mcpServers"}
     ):
         raise ValueError("MCP 配置须包含至多 4 个 mcpServers 条目。")
-    result = []
-    for name, entry in servers.items():
-        if (
-            not _NAME.fullmatch(name)
-            or not isinstance(entry, dict)
-            or set(entry) - {"command", "args", "cwd", "risk"}
-        ):
-            raise ValueError("MCP 服务配置字段无效。")
-        command = Path(entry.get("command", ""))
-        args = entry.get("args", [])
-        cwd = entry.get("cwd")
-        risk = entry.get("risk", "write")
-        if (
-            not command.is_absolute()
-            or command.suffix.casefold() in {".bat", ".cmd", ".ps1"}
-            or (os.name == "nt" and command.suffix.casefold() != ".exe")
-        ):
-            raise ValueError("MCP command 须为本机可执行文件绝对路径。")
-        if (
-            not isinstance(args, list)
-            or len(args) > 32
-            or any(
-                not isinstance(arg, str) or len(arg) > 2048 or "\x00" in arg
-                for arg in args
-            )
-            or risk not in ("write", "network")
-        ):
-            raise ValueError("MCP args 或 risk 无效。")
-        result.append(
-            Server(
-                name, command, tuple(args), Path(cwd) if cwd is not None else None, risk
-            )
+    return servers
+
+
+def _server(name, entry, *, external=False):
+    if (
+        not _NAME.fullmatch(name)
+        or not isinstance(entry, dict)
+        or set(entry)
+        - (
+            {"command", "args", "cwd", "risk"}
+            if external
+            else {"command", "args", "cwd", "risk", "enabled"}
         )
-    return result
+    ):
+        raise ValueError("MCP 服务配置字段无效。")
+    command = _absolute_path(entry.get("command"))
+    if command.suffix.casefold() in {".bat", ".cmd", ".ps1", ".sh", ".py", ".js"} or (
+        os.name == "nt" and command.suffix.casefold() != ".exe"
+    ):
+        raise ValueError("MCP command 须为本机非脚本可执行文件。")
+    args = entry.get("args", [])
+    cwd = entry.get("cwd")
+    risk = entry.get("risk", "write")
+    enabled = entry.get("enabled", external)
+    if (
+        not isinstance(args, list)
+        or len(args) > 32
+        or any(
+            not isinstance(arg, str) or len(arg) > 2048 or "\x00" in arg for arg in args
+        )
+        or risk not in ("write", "network")
+        or type(enabled) is not bool
+    ):
+        raise ValueError("MCP args、risk 或 enabled 无效。")
+    return Server(
+        name,
+        command,
+        tuple(args),
+        _absolute_path(cwd) if cwd is not None else None,
+        risk,
+        enabled,
+    )
+
+
+def _absolute_path(value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 4096
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        or value.startswith(("//", chr(92) * 2))
+    ):
+        raise ValueError("MCP 命令和工作目录须为本机绝对路径。")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("MCP 命令和工作目录须为本机绝对路径。")
+    return path
+
+
+def _settings(value):
+    return [
+        _server(name, entry, external=True)
+        for name, entry in _read_config(Path(value), external=True).items()
+    ]
+
+
+def _registry():
+    external = _external_config()
+    if external:
+        return True, _settings(external)
+    return False, [
+        _server(name, entry) for name, entry in _read_config(mcp_servers_file()).items()
+    ]
+
+
+def registry_status():
+    external, servers = _registry()
+    return {
+        "source": "environment" if external else "data",
+        "read_only": external,
+        "servers": [
+            {"name": item.name, "risk": item.risk, "enabled": item.enabled}
+            for item in servers
+        ],
+    }
+
+
+def _named_server(name):
+    _, servers = _registry()
+    for server in servers:
+        if server.name == name:
+            return server
+    raise KeyError(name)
+
+
+def _launch_spec(server, cwd):
+    return {
+        "command": str(server.command),
+        "args": list(server.args),
+        "cwd": str(cwd) if cwd else None,
+        "risk": server.risk,
+    }
+
+
+def server_details(name):
+    server = _named_server(name)
+    return {**_launch_spec(server, server.cwd), "enabled": server.enabled}
+
+
+def save_server(name, entry):
+    with _registry_lock:
+        if _external_config():
+            raise PermissionError("MCP_SERVERS_CONFIG 生效时，注册表为只读。")
+        if not _NAME.fullmatch(name):
+            raise ValueError("MCP 服务名称无效。")
+        path = mcp_servers_file()
+        with pin_directory(path.parent, create=entry is not None) as directory:
+            servers = _read_config(path, directory=directory)
+            if entry is None:
+                del servers[name]
+            else:
+                if name not in servers:
+                    entry = {**entry, "enabled": False}
+                server = _server(name, entry)
+                with ExitStack() as stack:
+                    _pin_executable(server.command, stack)
+                    if server.cwd:
+                        stack.enter_context(pin_directory(server.cwd))
+                servers[name] = {
+                    **_launch_spec(server, server.cwd),
+                    "enabled": server.enabled,
+                }
+            if len(servers) > 4:
+                raise ValueError("最多配置 4 个 MCP 服务。")
+            raw = (
+                json.dumps(
+                    {"mcpServers": servers}, ensure_ascii=False, indent=2
+                ).encode("utf-8")
+                + b"\n"
+            )
+            if len(raw) > _MAX_WIRE:
+                raise ValueError("MCP 配置超过 64 KiB。")
+            replace_pinned(directory, path.name, raw)
+
+
+def _pin_executable(command, stack):
+    parent = _local_file(command, stack)
+    fd = parent.open_read(command.name)
+    stack.callback(os.close, fd)
+    stat = os.fstat(fd)
+    if not is_plain_file(stat):
+        raise ValueError("MCP command 须为普通本机文件。")
+    if os.name != "nt" and (not stat.st_mode & 0o111 or os.read(fd, 2) == b"#!"):
+        raise ValueError("MCP command 须为本机非脚本可执行文件。")
+    return fd
+
+
+def _workdir(server, workspace):
+    cwd = server.cwd or workspace
+    if not cwd.is_absolute() or not cwd.is_relative_to(workspace):
+        raise ValueError("MCP 工作目录须位于当前工作区内。")
+    return cwd
+
+
+def _identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _probe_plan(name, workspace):
+    server = _named_server(name)
+    cwd = _workdir(server, workspace)
+    with ExitStack() as stack:
+        executable = os.fstat(_pin_executable(server.command, stack))
+        stack.enter_context(pin_directory(cwd))
+    launch = _launch_spec(server, cwd)
+    identity = _identity(executable)
+    revision = sha256(
+        json.dumps([name, launch, identity], sort_keys=True).encode()
+    ).hexdigest()
+    return server, {**launch, "revision": revision}, identity
+
+
+def probe_preview(name, workspace):
+    _, plan, _ = _probe_plan(name, workspace)
+    return plan
+
+
+async def probe(name, workspace, revision):
+    with anyio.fail_after(_STARTUP):
+        async with _probe_slot:
+            server, plan, identity = await anyio.to_thread.run_sync(
+                _probe_plan, name, workspace
+            )
+            if revision != plan["revision"]:
+                raise ValueError("启动配置已变更，请重新确认。")
+            catalog = await _discover((server,), workspace, probe_identity=identity)
+    return [tool.name for tool in catalog.values()]
+
+
+async def discover_for_turn(workspace, selected):
+    if selected == []:
+        return {}
+    if selected is None:
+        # The original explicit-file integration predates per-session selection.
+        external = _external_config()
+        return await discover(external, workspace) if external else {}
+    _, servers = _registry()
+    enabled = {server.name: server for server in servers if server.enabled}
+    if any(name not in enabled for name in selected):
+        raise ValueError("选择的 MCP 服务不存在或已停用。")
+    return await _discover(
+        (enabled[name] for name in dict.fromkeys(selected)), workspace
+    )
 
 
 def _safe_args(workspace, args):
@@ -160,6 +354,12 @@ async def _stop(process):
         return
     _, job = active
     with anyio.CancelScope(shield=True):
+        with anyio.move_on_after(0.5):
+            with suppress(
+                OSError, anyio.BrokenResourceError, anyio.ClosedResourceError
+            ):
+                await process.stdin.aclose()
+                await process.wait()
         if job:
             job.close()
         if os.name != "nt":
@@ -178,10 +378,8 @@ async def shutdown():
 
 
 @asynccontextmanager
-async def _connection(server, workspace):
-    cwd = server.cwd or workspace
-    if not cwd.is_absolute() or not cwd.is_relative_to(workspace):
-        raise ValueError("MCP 工作目录须位于当前工作区内。")
+async def _connection(server, workspace, *, probe_identity=None):
+    cwd = _workdir(server, workspace)
     env = {
         name: value
         for name, value in os.environ.items()
@@ -190,11 +388,12 @@ async def _connection(server, workspace):
     }
     env["PATH"] = os.pathsep.join((str(server.command.parent), os.defpath))
     with ExitStack() as stack:
-        executable_parent = _local_file(server.command, stack)
-        executable_fd = executable_parent.open_read(server.command.name)
-        stack.callback(os.close, executable_fd)
-        if not is_plain_file(os.fstat(executable_fd)):
-            raise ValueError("MCP command 须为普通本机文件。")
+        executable_fd = _pin_executable(server.command, stack)
+        if (
+            probe_identity is not None
+            and _identity(os.fstat(executable_fd)) != probe_identity
+        ):
+            raise ValueError("启动程序已变更，请重新确认。")
         directory = stack.enter_context(pin_directory(cwd))
         workdir, fds = directory.process_directory()
         executable = str(server.command)
@@ -296,10 +495,16 @@ class _Rpc:
 
 
 async def discover(value, workspace):
+    return await _discover(_settings(value), workspace)
+
+
+async def _discover(servers, workspace, *, probe_identity=None):
     catalog = {}
-    for server in _settings(value):
+    for server in servers:
         with anyio.fail_after(_STARTUP):
-            async with _connection(server, workspace) as rpc:
+            async with _connection(
+                server, workspace, probe_identity=probe_identity
+            ) as rpc:
                 cursor = None
                 for _ in range(4):
                     page = await rpc.request(

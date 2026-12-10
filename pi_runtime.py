@@ -10,6 +10,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+from time import monotonic
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
@@ -97,6 +98,9 @@ class PiRequest(BaseModel):
     workspace_path: WorkspacePath | None = None
     workspace_permission: Literal["read_only", "ask", "auto_edit"] = "read_only"
     read_workflow: PiReadWorkflow | None = None
+    enabled_mcp_servers: (
+        list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]{1,64}$")]] | None
+    ) = Field(default=None, max_length=4)
     reasoning_effort: Literal["low", "medium", "high", "max"] | None = None
 
     @model_validator(mode="after")
@@ -802,6 +806,7 @@ async def _tool_round(
     events = []
     try:
         for call, result in zip(calls, results):
+            started = monotonic()
             async with aclosing(
                 _tool_frames(
                     workspace,
@@ -821,6 +826,7 @@ async def _tool_round(
                 "name": call["function"]["name"],
                 "call_id": call["id"],
                 "status": result.status,
+                "elapsed_ms": round((monotonic() - started) * 1000),
                 "preview": result.content[:2000],
             }
             if result.path is not None:
@@ -1141,13 +1147,17 @@ async def _events(request, gateway, key, workspace, store, image_input):
         )
         mcp_tools = None
         if workspace is not None and request.read_workflow is None:
-            config = os.getenv("MCP_SERVERS_CONFIG", "").strip()
-            if config:
+            selected = request.enabled_mcp_servers
+            if selected or (
+                selected is None and os.getenv("MCP_SERVERS_CONFIG", "").strip()
+            ):
                 import mcp_client
 
                 try:
                     with anyio.fail_after(12):
-                        mcp_tools = await mcp_client.discover(config, workspace)
+                        mcp_tools = await mcp_client.discover_for_turn(
+                            workspace, selected
+                        )
                 except (
                     OSError,
                     ValueError,

@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 from pathlib import Path
 import sys
 from uuid import uuid4
@@ -111,11 +113,19 @@ def test_mcp_setup_and_arguments_reject_escape(mcp_example, tmp_path):
 
 
 @pytest.mark.parametrize("approved", [True, False])
+@pytest.mark.parametrize("source", ["environment", "registry"])
 def test_runtime_requires_mcp_approval_in_auto_edit(
-    monkeypatch, tmp_path, mcp_example, approved
+    monkeypatch, tmp_path, mcp_example, approved, source
 ):
     workspace, config = mcp_example
-    monkeypatch.setenv("MCP_SERVERS_CONFIG", str(config))
+    if source == "environment":
+        monkeypatch.setenv("MCP_SERVERS_CONFIG", str(config))
+    else:
+        monkeypatch.delenv("MCP_SERVERS_CONFIG", raising=False)
+        monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path))
+        entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["fixture"]
+        mcp.save_server("fixture", entry)
+        mcp.save_server("fixture", {**entry, "enabled": True})
     store = AgentSessionStore(tmp_path / "sessions")
     requests = []
     _gateway(
@@ -138,6 +148,8 @@ def test_runtime_requires_mcp_approval_in_auto_edit(
         requests,
     )
     request = _request(str(uuid4()), "auto_edit")
+    if source == "registry":
+        request.enabled_mcp_servers = ["fixture"]
 
     async def run():
         events = []
@@ -167,6 +179,14 @@ def test_runtime_requires_mcp_approval_in_auto_edit(
         "suggested_prefix"
     )
     assert (workspace / "ran.txt").exists() is approved
+    tool_event = next(
+        event for event in events if event.get("pi_tool") == "mcp_fixture_echo"
+    )
+    assert isinstance(tool_event["elapsed_ms"], int) and tool_event["elapsed_ms"] >= 0
+    assert (
+        store.get(str(request.session_id))["turns"][0]["tools"][0]["elapsed_ms"]
+        == tool_event["elapsed_ms"]
+    )
     assert not pi_runtime._command_permissions.get(str(request.session_id))
     assert not mcp._processes
     assert requests[0][1]["messages"][0] == requests[-1][1]["messages"][0]
@@ -249,3 +269,158 @@ def test_mcp_approval_timeout_is_a_tool_result(monkeypatch, tmp_path, mcp_exampl
     )
     assert "超时" in tool["content"]
     assert not (workspace / "ran.txt").exists()
+
+
+def test_managed_registry_is_atomic_and_opt_in(monkeypatch, tmp_path, mcp_example):
+    workspace, config = mcp_example
+    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MCP_SERVERS_CONFIG", raising=False)
+    entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["fixture"]
+    mcp.save_server("fixture", {**entry, "enabled": True})
+    assert mcp.registry_status()["servers"] == [
+        {"name": "fixture", "risk": "network", "enabled": False}
+    ]
+    with pytest.raises(ValueError, match="已停用"):
+        anyio.run(mcp.discover_for_turn, workspace, ["fixture"])
+    mcp.save_server("fixture", {**entry, "enabled": True})
+    assert anyio.run(mcp.discover_for_turn, workspace, None) == {}
+    assert anyio.run(mcp.discover_for_turn, workspace, []) == {}
+    assert list(anyio.run(mcp.discover_for_turn, workspace, ["fixture"])) == [
+        "mcp_fixture_echo"
+    ]
+
+    registry = tmp_path / "mcp_servers.json"
+    previous = registry.read_bytes()
+
+    def failed_replace(*args):
+        raise OSError("fixture failure")
+
+    monkeypatch.setattr(mcp, "replace_pinned", failed_replace)
+    with pytest.raises(OSError):
+        mcp.save_server("fixture", {**entry, "enabled": False})
+    assert registry.read_bytes() == previous
+    assert mcp.registry_status()["servers"][0]["enabled"]
+
+    monkeypatch.setenv("MCP_SERVERS_CONFIG", str(config))
+    external = config.read_bytes()
+    assert mcp.registry_status()["read_only"]
+    assert anyio.run(mcp.discover_for_turn, workspace, []) == {}
+
+    for value in (None, entry):
+        with pytest.raises(PermissionError):
+            mcp.save_server("fixture", value)
+    assert config.read_bytes() == external
+    assert registry.read_bytes() == previous
+
+
+def test_managed_registry_rejects_invalid_program_and_link(
+    monkeypatch, tmp_path, mcp_example
+):
+    _, config = mcp_example
+    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MCP_SERVERS_CONFIG", raising=False)
+    script = tmp_path / "bad-script"
+    script.write_text("#!/bin/sh", encoding="utf-8")
+    if os.name != "nt":
+        script.chmod(0o700)
+    with pytest.raises(ValueError):
+        mcp.save_server("fixture", {"command": str(script)})
+    with pytest.raises(ValueError, match="risk"):
+        mcp.save_server(
+            "fixture", {"command": str(Path(sys.executable).resolve()), "risk": "read"}
+        )
+    path = tmp_path / "mcp_servers.json"
+    assert not path.exists()
+    try:
+        path.symlink_to(config)
+    except OSError:
+        pytest.skip("Symbolic links require host privileges")
+    before = config.read_bytes()
+    with pytest.raises((ValueError, OSError)):
+        mcp.registry_status()
+    with pytest.raises((ValueError, OSError)):
+        mcp.save_server("fixture", {"command": str(Path(sys.executable).resolve())})
+    assert config.read_bytes() == before
+
+
+def test_probe_requires_confirmation_and_reaps_server(
+    monkeypatch, tmp_path, mcp_example
+):
+    import prism_gateway as vp
+    from conftest import local_test_client
+
+    workspace, config = mcp_example
+    monkeypatch.setenv("PRISM_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("MCP_SERVERS_CONFIG", raising=False)
+    entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["fixture"]
+    mcp.save_server("fixture", entry)
+    origin = {"Origin": "http://127.0.0.1:4000"}
+    path = "/local/mcp-servers/fixture/"
+    payload = {"workspace_path": str(workspace)}
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "key", "fixture-proxy-access")
+    headers = {**origin, "Authorization": "Bearer fixture-proxy-access"}
+    with local_test_client(vp.app) as client:
+        assert client.get("/local/mcp-servers").status_code == 401
+        assert (
+            client.get(
+                "/local/mcp-servers",
+                headers={**headers, "Origin": "http://example.invalid"},
+            ).status_code
+            == 403
+        )
+        registry = client.get("/local/mcp-servers", headers=headers).json()
+        assert registry["servers"] == [
+            {"name": "fixture", "risk": "network", "enabled": False}
+        ]
+        assert (
+            client.post(path + "probe", json=payload, headers=headers).status_code
+            == 400
+        )
+        plan = client.post(path + "probe-preview", json=payload, headers=headers).json()
+        assert plan["command"] == entry["command"]
+        assert plan["args"] == entry["args"]
+        assert plan["cwd"] == str(workspace)
+        assert not mcp._processes and not (workspace / "ran.txt").exists()
+        mcp.save_server("fixture", {**entry, "risk": "write"})
+        result = client.post(
+            path + "probe",
+            json={**payload, "revision": plan["revision"]},
+            headers=headers,
+        )
+        assert result.status_code == 409
+        assert not mcp._processes and not (workspace / "ran.txt").exists()
+        plan = client.post(path + "probe-preview", json=payload, headers=headers).json()
+        result = client.post(
+            path + "probe",
+            json={**payload, "revision": plan["revision"]},
+            headers=headers,
+        )
+        assert result.json() == {"tools": ["echo"]}
+        assert not mcp._processes and not (workspace / "ran.txt").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory junction")
+def test_managed_registry_rejects_data_root_junction(
+    monkeypatch, tmp_path, mcp_example
+):
+    _, config = mcp_example
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    alias = tmp_path / "data-alias"
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "mklink", "/J", str(alias), str(outside)],
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        pytest.skip("Host could not create a directory junction")
+    monkeypatch.delenv("MCP_SERVERS_CONFIG", raising=False)
+    monkeypatch.setenv("PRISM_DATA_DIR", str(alias))
+    entry = json.loads(config.read_text(encoding="utf-8"))["mcpServers"]["fixture"]
+    try:
+        with pytest.raises((ValueError, OSError)):
+            mcp.registry_status()
+        with pytest.raises((ValueError, OSError)):
+            mcp.save_server("fixture", entry)
+        assert list(outside.iterdir()) == []
+    finally:
+        alias.rmdir()

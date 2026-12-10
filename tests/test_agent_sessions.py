@@ -475,3 +475,65 @@ def test_metadata_and_fork_reject_junction_in_session_root(tmp_path):
         assert journal.read_bytes() == original
     finally:
         os.rmdir(alias)
+
+
+def test_search_is_bounded_and_omits_private_journal_events(monkeypatch, tmp_path):
+    import agent_sessions
+
+    store = AgentSessionStore(tmp_path / "sessions")
+    first, second, archived = (str(uuid4()) for _ in range(3))
+    store.start(first, model="mock", title="Needle in title")
+    (tmp_path / "workspace-fixture").mkdir()
+    store.start(
+        second,
+        model="mock",
+        title="Old session",
+        workspace=str(tmp_path / "workspace-fixture"),
+    )
+    store.append_messages(
+        second,
+        [
+            {"role": "user", "content": "Message with NEEDLE inside"},
+            {"role": "assistant", "content": "Independent response"},
+            {
+                "role": "tool",
+                "content": "never-match-tool-output",
+                "tool_call_id": "test",
+            },
+        ],
+    )
+    store.start(archived, model="mock", title="Needle in archive")
+    store.delete(archived)
+    assert {hit["match_source"] for hit in store.search("needle")["sessions"]} == {
+        "message",
+        "title",
+    }
+    assert (
+        store.search("workspace-fixture")["sessions"][0]["match_source"] == "workspace"
+    )
+    assert store.search("never-match-tool-output")["sessions"] == []
+    assert store.search("Needle in archive")["sessions"] == []
+    monkeypatch.setattr(agent_sessions, "_SEARCH_RESULTS", 1)
+    assert len(store.search("needle")["sessions"]) == 1
+    assert store.search("needle")["truncated"]
+    monkeypatch.setattr(agent_sessions, "_SEARCH_SESSIONS", 1)
+    assert store.search("no match") == {"sessions": [], "truncated": True}
+    monkeypatch.setattr(agent_sessions, "_SEARCH_SESSIONS", 4)
+    monkeypatch.setattr(agent_sessions, "_SEARCH_BYTES", 8)
+    assert store.search("needle") == {"sessions": [], "truncated": True}
+    monkeypatch.setattr(agent_sessions, "_SEARCH_ENTRIES", 1)
+    assert store.search("needle")["truncated"]
+
+
+def test_search_does_not_follow_session_file_links(tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    name = str(uuid4())
+    target = tmp_path / (name + ".jsonl")
+    outside = AgentSessionStore(tmp_path)
+    outside.start(name, model="mock", title="hidden-search-fixture")
+    store.root.mkdir()
+    try:
+        (store.root / target.name).symlink_to(target)
+    except OSError:
+        pytest.skip("Symbolic links require host privileges")
+    assert store.search("hidden-search-fixture")["sessions"] == []

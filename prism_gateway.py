@@ -417,6 +417,17 @@ async def _lifespan(_app: FastAPI):
         await run_in_threadpool(COLAB_RUNTIME.shutdown)
 
 
+def _omit_search_query(record: logging.LogRecord) -> bool:
+    args = record.args
+    if isinstance(args, tuple) and len(args) == 5 and isinstance(args[2], str):
+        path = args[2].partition("?")[0]
+        if path == "/v1/agent/sessions/search":
+            record.args = (*args[:2], path, *args[3:])
+    return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_omit_search_query)
+
 WEB_ROOT = app_paths.app_dir() / "web"
 app = FastAPI(title="Prism", version="1.0.0", lifespan=_lifespan)
 if (WEB_ROOT / "dist" / "assets").is_dir():
@@ -1704,6 +1715,12 @@ async def _provider_state_error(request: Request, exc: ProviderStateError):
 
 @app.exception_handler(RequestValidationError)
 async def _validation_error(request: Request, exc: RequestValidationError):
+    if request.scope.get("endpoint") is pi_chat:
+        return _err(
+            "Agent 请求格式无效，请检查消息、工作区和 MCP 服务选择。",
+            422,
+            "invalid_request_error",
+        )
     if request.scope.get("endpoint") is images_generations:
         return _err(
             "生图请求格式无效，请检查 model、prompt 和参数类型。",
@@ -2686,6 +2703,18 @@ def pi_list_sessions(request: Request):
         return _err("会话记录无法读取。", 409, "invalid_request_error")
 
 
+@app.get("/v1/agent/sessions/search")
+def pi_search_sessions(request: Request, q: str = ""):
+    if rejected := _local_management_access(request):
+        return rejected
+    try:
+        return JSONResponse(SESSIONS.search(q), headers={"Cache-Control": "no-store"})
+    except ValueError:
+        return _err("搜索关键词须为 1 到 120 个字符。", 400, "invalid_request_error")
+    except OSError:
+        return _err("会话记录无法搜索。", 409, "invalid_request_error")
+
+
 @app.get("/v1/agent/sessions/archived")
 def pi_list_archived_sessions(request: Request):
     if not _can_manage_providers(request):
@@ -3365,6 +3394,92 @@ async def _local_json(request: Request, limit: int = 8192):
     if not isinstance(payload, dict):
         raise ValueError
     return payload
+
+
+def _mcp_response(data):
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/local/mcp-servers")
+def local_mcp_servers(request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    import mcp_client
+
+    try:
+        return _mcp_response(mcp_client.registry_status())
+    except (OSError, ValueError, TypeError):
+        return _err("MCP 配置无法读取，请检查本机 JSON 文件。", 409)
+
+
+@app.put("/local/mcp-servers/{name}")
+@app.delete("/local/mcp-servers/{name}")
+async def local_mcp_save(name: str, request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    import mcp_client
+
+    try:
+        body = (
+            await _local_json(request, 64 * 1024) if request.method == "PUT" else None
+        )
+        await run_in_threadpool(mcp_client.save_server, name, body)
+    except KeyError:
+        return _err("MCP 服务不存在。", 404)
+    except PermissionError:
+        return _err("MCP 注册表为只读，或文件系统拒绝写入。", 403)
+    except (ValueError, TypeError):
+        return _err(
+            "MCP 配置无效，请检查名称、本机程序路径、参数、目录和风险类型。", 400
+        )
+    except OSError:
+        return _err("MCP 配置无法保存，请检查本机程序及目录。", 409)
+    return _mcp_response({"ok": True})
+
+
+@app.post("/local/mcp-servers/{name}/{action}")
+async def local_mcp_action(name: str, action: str, request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    import mcp_client
+
+    try:
+        if action == "details":
+            return _mcp_response(
+                await run_in_threadpool(mcp_client.server_details, name)
+            )
+        if action not in {"probe-preview", "probe"}:
+            return _err("MCP 操作不存在。", 404)
+        body = await _local_json(request)
+        selection = body.get("workspace_path")
+        workspace = (
+            await run_in_threadpool(pi_runtime.workspace_root, selection)
+            if isinstance(selection, str)
+            else None
+        )
+        if workspace is None:
+            return _err("请选择有效的本机工作区。", 400, "invalid_request_error")
+        if action == "probe-preview":
+            return _mcp_response(
+                await run_in_threadpool(mcp_client.probe_preview, name, workspace)
+            )
+        revision = body.get("revision")
+        if not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision):
+            return _err("请先确认即将启动的 MCP 命令。", 400, "invalid_request_error")
+        return _mcp_response(
+            {"tools": await mcp_client.probe(name, workspace, revision)}
+        )
+    except KeyError:
+        return _err("MCP 服务不存在。", 404)
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        TimeoutError,
+        anyio.BrokenResourceError,
+        anyio.ClosedResourceError,
+    ):
+        return _err("MCP 无法完成操作，请检查配置和工作区，重新确认后再试。", 409)
 
 
 def _update_gateway_setting(request: Request, name: str, value: str):

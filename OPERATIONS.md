@@ -68,6 +68,10 @@ Prism 将工作台操作限定为 `qwen-img` 会话。远端看门狗默认在�
 
 `TOOL_RECOVERY_ENABLED=1` 开启工具恢复建议 API。`TOOL_RECOVERY_AUTO_ENABLED=1` 可针对已配对的明确格式错误追加阅读提示。`TOOL_RECOVERY_SUPPRESS_ENABLED=1` 可在连续两次命中时对下一次上游请求临时隐藏误用工具。三项默认关闭，互相独立。
 
+在「模型与服务 → MCP 服务」可管理本机 stdio 注册表。控制台默认使用数据目录下的 `mcp_servers.json`。显式设置 `MCP_SERVERS_CONFIG` 后使用指定文件，控制台保持只读。新增服务默认停用，启用后仍须在工作区对话的「参数」中为当前会话选择。旧客户端省略 `enabled_mcp_servers` 时，显式文件配置沿用原有自动发现行为。传 `[]` 可明确关闭该轮 MCP。写入或联网工具均需逐次审批。
+
+探测时请先核对实际程序、参数及工作目录。确认后 Prism 只枚举工具，随后关闭进程及其进程树。注册表以本机 JSON 保存启动参数，请勿把密钥放入参数。MCP 程序是以当前用户权限运行的本机程序，应仅注册信任的服务。
+
 仓库还附带可选的任务卡体检 MCP 工具 `tools/criteria_mcp.py`。安装开发依赖后可通过 stdio 使用。规则检查在本机完成，模型评审会根据 `PROXY_BASE` 和 `CRITERIA_MODEL` 经代理调用模型。如果网关启用了鉴权，请在 MCP 进程的环境中设置同一个 `PROXY_API_KEY`。
 
 ## 排障与日志

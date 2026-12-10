@@ -1,4 +1,5 @@
 import json
+import logging
 from uuid import uuid4
 
 import httpx
@@ -417,3 +418,50 @@ def test_update_and_fork_routes_preserve_source_journal(monkeypatch, tmp_path):
             == branch
         )
         assert journal.read_bytes() == after_metadata
+
+
+def test_search_route_has_local_gateway_auth_and_no_cache(monkeypatch, tmp_path):
+    store = AgentSessionStore(tmp_path / "sessions")
+    monkeypatch.setattr(vp, "SESSIONS", store)
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "key", "search-fixture-key")
+    session_id = str(uuid4())
+    store.start(session_id, model="mock", title="A different title")
+    store.append_messages(
+        session_id, [{"role": "user", "content": "A searchable marker"}]
+    )
+    path = "/v1/agent/sessions/search"
+    headers = {"Authorization": "Bearer search-fixture-key", **ORIGIN}
+    with local_test_client(vp.app) as client:
+        assert client.get(path, params={"q": "marker"}).status_code == 401
+        assert (
+            client.get(
+                path,
+                params={"q": "marker"},
+                headers={**headers, "Origin": "http://example.invalid"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.get(path, params={"q": "x" * 121}, headers=headers).status_code
+            == 400
+        )
+        response = client.get(path, params={"q": "marker"}, headers=headers)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["sessions"][0]["session_id"] == session_id
+
+
+def test_search_terms_are_omitted_from_gateway_access_logs():
+    url = "/v1/agent/sessions/search?q=private-testing-phrase"
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        "fixture",
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:1234", "GET", url, "1.1", 200),
+        None,
+    )
+    assert vp._omit_search_query(record)
+    assert "private-testing-phrase" not in record.getMessage()
+    assert "/v1/agent/sessions/search HTTP" in record.getMessage()

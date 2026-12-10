@@ -1,6 +1,7 @@
 # ===== 密钥与本地配置（绝不入库）=====
 .env
 .env.local
+/mcp_servers.json
 *.key
 *.pem
 *service-account*.json

@@ -1,6 +1,7 @@
 """Local append-only conversation and file-undo journal for the console Agent."""
 
 from contextlib import contextmanager
+from itertools import islice
 import json
 import logging
 from hashlib import sha256
@@ -18,6 +19,10 @@ from local_paths import is_plain_file, pin_directory
 _LOG = logging.getLogger(__name__)
 _MAX_JOURNAL = 64 * 1024 * 1024
 _MAX_SUMMARY = 64 * 1024
+_SEARCH_ENTRIES = 1024
+_SEARCH_SESSIONS = 80
+_SEARCH_BYTES = 512 * 1024
+_SEARCH_RESULTS = 20
 _ROLES = {"system", "user", "assistant", "tool", "developer"}
 _PERMISSIONS = {"read_only", "ask", "auto_edit"}
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -642,6 +647,124 @@ class AgentSessionStore:
             ),
             reverse=True,
         )[:limit]
+
+    def search(self, query):
+        query = query.strip()
+        if not 1 <= len(query) <= 120:
+            raise ValueError("搜索关键词须为 1 到 120 个字符。")
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        matches = []
+        truncated = False
+        try:
+            with self._lock, pin_directory(self.root) as root:
+                candidates = []
+                with root.scandir() as entries:
+                    for index, entry in enumerate(islice(entries, _SEARCH_ENTRIES + 1)):
+                        if index == _SEARCH_ENTRIES:
+                            truncated = True
+                            break
+                        path = root.path / entry.name
+                        if path.suffix != ".jsonl":
+                            continue
+                        try:
+                            if _uuid(path.stem) != path.stem:
+                                continue
+                            info = root.stat(path.name)
+                            if is_plain_file(info):
+                                candidates.append((info.st_mtime_ns, path.name, info))
+                        except (ValueError, OSError):
+                            continue
+                truncated |= len(candidates) > _SEARCH_SESSIONS
+                for _, name, info in sorted(candidates, reverse=True)[
+                    :_SEARCH_SESSIONS
+                ]:
+                    try:
+                        rows, partial = self._search_rows(root, name, info)
+                        truncated |= partial
+                        if hit := self._search_match(rows, pattern):
+                            matches.append(hit)
+                            if len(matches) > _SEARCH_RESULTS:
+                                truncated = True
+                                break
+                    except (ValueError, OSError, KeyError, TypeError, AttributeError):
+                        continue
+        except FileNotFoundError:
+            pass
+        return {"sessions": matches[:_SEARCH_RESULTS], "truncated": truncated}
+
+    @staticmethod
+    def _search_rows(root, name, info):
+        with os.fdopen(root.open_read(name), "rb") as journal:
+            opened = os.fstat(journal.fileno())
+            if not is_plain_file(opened) or not os.path.samestat(info, opened):
+                return [], False
+            raw = journal.read(_SEARCH_BYTES + 1)
+        partial = len(raw) > _SEARCH_BYTES
+        complete = (
+            raw[:_SEARCH_BYTES].rsplit(b"\n", 1)[0]
+            if b"\n" in raw[:_SEARCH_BYTES]
+            else b""
+        )
+        rows = [json.loads(line) for line in complete.split(b"\n") if line]
+        if (
+            not rows
+            or rows[0].get("type") != "meta"
+            or rows[0]["meta"]["session_id"] != Path(name).stem
+        ):
+            return [], partial
+        if rows[0]["meta"].get("forked_from") and not any(
+            row.get("type") == "fork_ready" for row in rows
+        ):
+            return [], partial
+        return rows, partial
+
+    @staticmethod
+    def _search_match(rows, pattern):
+        if not rows:
+            return None
+        meta = _metadata(rows)
+
+        def hit(source, value):
+            if isinstance(value, str) and (match := pattern.search(value)):
+                low, high = max(0, match.start() - 40), min(
+                    len(value), match.end() + 45
+                )
+                summary = (
+                    ("…" if low else "")
+                    + " ".join(value[low:high].split())
+                    + ("…" if high < len(value) else "")
+                )
+                return {
+                    **{
+                        key: meta[key]
+                        for key in (
+                            "session_id",
+                            "title",
+                            "model",
+                            "workspace",
+                            "permission",
+                            "pinned",
+                            "created_at",
+                            "updated_at",
+                        )
+                        if key in meta
+                    },
+                    "match_source": source,
+                    "snippet": summary,
+                }
+            return None
+
+        for field in ("title", "workspace"):
+            if result := hit(field, meta.get(field)):
+                return result
+        for row in reversed(rows):
+            if row.get("ui", {}).get("internal_image"):
+                continue
+            for message in reversed(_message_records(row)):
+                if message.get("role") in {"user", "assistant"}:
+                    if result := hit("message", _text(message.get("content"))):
+                        return result
+        return None
 
     def _list_active_summaries(self, root):
         summaries = []

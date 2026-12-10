@@ -145,3 +145,14 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 | `POST /local/provider-settings/{name}/fetch-models` | 只读拉取兼容通道的上游模型候选，由用户选择保存 |
 
 密钥修改响应仅包含状态。控制台保存新网关 Key 后会更新当前标签页的凭据。
+
+
+### 本机 MCP 注册表与会话搜索
+
+- `GET /local/mcp-servers` 返回配置来源、只读标记及服务名称、风险和启用状态。
+- `PUT /local/mcp-servers/{name}` 以 `command`、`args`、`cwd`、`risk` 与 `enabled` 保存服务；新服务始终停用。使用 `DELETE /local/mcp-servers/{name}` 删除。显式 `MCP_SERVERS_CONFIG` 禁止通过控制台改写。
+- `POST /local/mcp-servers/{name}/details` 读取启动设置用于编辑。向 `.../{name}/probe-preview` POST `workspace_path` 取得启动参数及 `revision`，在确认后向 `.../{name}/probe` POST 相同工作区及 `revision`，成功返回工具名 `tools`。这三个接口均位于 `/local/mcp-servers` 下。
+- `POST /v1/agent/chat` 可选 `enabled_mcp_servers`，至多 4 个已启用的服务名，仅用于工作区回合。空数组明确关闭，省略字段继续兼容显式 MCP 文件的历史行为。
+- `GET /v1/agent/sessions/search?q=...` 搜索活跃会话的标题、工作区路径和用户/助手消息。关键词长度为 1–120 字符。每次至多枚举 1,024 个目录项，按文件更新时间优先读取其中至多 80 份日志，每份最多读取前 512 KiB 加 1 字节用于判断截断。返回最多 20 条 `sessions`（含 `match_source` 与 `snippet`）和 `truncated`。归档与工具输出不参与搜索。
+
+上述接口仅供本机同源控制台使用。配置了网关 Key 时需要当前 Bearer 凭据。

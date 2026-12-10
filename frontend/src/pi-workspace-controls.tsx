@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, message } from './api'
 import { chatHeaders } from './model-controls'
-import { DiffBlock, GlassSelect, Notice, SegmentedTabs, Sheet } from './ui'
+import { DiffBlock, diffCounts, fileDiff, GlassSelect, Notice, SegmentedTabs, Sheet } from './ui'
 
 export type Workspace = { name: string; path: string; instructions_file?: string | null }
 export type WorkspacePermission = 'read_only' | 'ask' | 'auto_edit'
@@ -11,7 +11,7 @@ export type EditProposal = {
   id: string; path?: string; workspace: string; diff?: string
   operation?: 'edit' | 'create' | 'delete' | 'command' | 'mcp'
   risk?: 'write' | 'network'
-  size?: number; timeout_seconds?: number; command?: string; suggested_prefix?: string | null
+  size?: number; removed_lines?: number; timeout_seconds?: number; command?: string; suggested_prefix?: string | null
 }
 export type EditResult = { id: string; status: string; message?: string }
 export type AutoEdit = { undo_id: string; path: string; diff?: string; operation?: string; undone?: boolean; status?: string; turn_id?: string }
@@ -422,7 +422,7 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
   const deleting = proposal.operation === 'delete'
   const mcp = proposal.operation === 'mcp'
   const command = proposal.operation === 'command' || mcp
-  const inspection = proposal.diff || proposal.command || (deleting ? proposal.path : '')
+  const inspection = fileDiff(proposal.diff, proposal.operation) || proposal.command || (deleting ? proposal.path : '')
   const inspectTitle = proposal.diff ? 'Diff 审阅' : mcp ? 'MCP 工具审阅' : command ? '命令审阅' : '删除审阅'
   const pendingTitle = mcp ? '等待 MCP 工具审批' : command ? '等待命令执行审批' : deleting ? '等待删除文件审批' : proposal.operation === 'create' ? '等待新建文件审批' : '等待修改文件审批'
   const labels: Record<string, string> = {
@@ -459,7 +459,7 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
   const countdown = proposal.timeout_seconds ? <span className={'tabular approval-timer' + (urgent ? ' is-countdown-urgent' : '')}>{formatCountdown(remaining)}</span> : null
   const title = expired ? '审批已超时' : busy ? '正在处理审批…' : pendingTitle
   const openDiff = () => onInspect?.(`${inspectTitle} · ${proposal.path || '操作'}`, inspection || '', proposal.workspace, proposal.id)
-  const diff = proposal.diff?.split(/\r?\n/) ?? []
+  const diff = proposal.diff ? fileDiff(proposal.diff, proposal.operation).split('\n') : []
   const actions = <>
     {error && <Notice>{error}</Notice>}
     <div className="approval-actions">
@@ -501,7 +501,7 @@ export function EditReview({ proposal, result, active, sessionId, gatewayKey, on
     {deleting
       ? <div className="approval-cmd">{proposal.path} · {proposal.size ?? 0} 字节（批准后移到系统回收站）</div>
       : command ? <div className="approval-cmd">{proposal.command}</div> : diff.length > 0 && <>
-        <DiffBlock content={diff.slice(0, 12).join('\n')} />
+        <DiffBlock content={diff.slice(0, 12).join('\n')} interactive />
         {diff.length > 12 && onInspect && <button type="button" className="btn-ghost-glass" onClick={openDiff}>
           展开抽屉查看全部（共 {diff.length} 行）
         </button>}
@@ -563,13 +563,77 @@ export function AutoEditReview({ edit, sessionId, gatewayKey, active, onUndo, on
 }
 
 
-export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, active, onRollback, onClose }: {
+function DiffTotals({ diff, diffs, deleted = 0 }: { diff?: string; diffs?: string[]; deleted?: number }) {
+  let added = 0
+  let removed = deleted
+  for (const item of diffs ?? [diff ?? '']) {
+    const counts = diffCounts(item)
+    added += counts.added
+    removed += counts.removed
+  }
+  return <span className="diff-totals tabular"><span aria-label={'新增 ' + added + ' 行'}>+{added}</span><span aria-label={'删除 ' + removed + ' 行'}>−{removed}</span></span>
+}
+
+export function TurnChangeSummary({ changes = [], proposals = [], outcomes, active, onFile, onReview }: {
+  changes?: CheckpointChange[]; proposals?: EditProposal[]; outcomes: Record<string, EditResult>; active: boolean
+  onFile: (path: string, checkpoint: boolean, proposal?: EditProposal) => void
+  onReview?: () => void
+}) {
+  const files = new Map<string, { changes: CheckpointChange[]; proposals: EditProposal[] }>()
+  for (const change of changes) {
+    const file = files.get(change.path) ?? { changes: [], proposals: [] }
+    file.changes.push(change)
+    files.set(change.path, file)
+  }
+  for (const proposal of proposals) {
+    if (!proposal.path || !['create', 'edit', 'delete'].includes(proposal.operation ?? '')) continue
+    const file = files.get(proposal.path) ?? { changes: [], proposals: [] }
+    file.proposals.push(proposal)
+    files.set(proposal.path, file)
+  }
+  if (!files.size) return null
+  const labels: Record<string, string> = {
+    applied: '已应用', recycled: '已移至回收站', rejected: '已拒绝', expired: '审批超时', failed: '失败',
+  }
+  return <section className="turn-changes" aria-label="本轮文件改动">
+    {onReview
+      ? <button type="button" className="btn-soft-glass checkpoint-entry" onClick={onReview}>本轮改动（{files.size} 个文件）</button>
+      : <strong>本轮改动（{files.size} 个文件）</strong>}
+    <ul>{Array.from(files, ([path, file]) => {
+      const statuses = new Set<string>(file.changes.map(change => change.undone ? '已撤销' : '已应用'))
+      const proposal = file.proposals.at(-1)
+      for (const item of file.proposals) {
+        const status = outcomes[item.id]?.status
+        if (status === 'applied' && file.changes.length) continue
+        statuses.add(status ? (labels[status] ?? status) : (active ? '待审批' : '未应用'))
+      }
+      // A checkpoint already records a successfully applied proposal's diff.
+      const diffs = [...file.changes.map(change => fileDiff(change.diff, change.operation)), ...file.proposals
+        .filter(item => outcomes[item.id]?.status !== 'applied' || !file.changes.length)
+        .map(item => fileDiff(item.diff, item.operation))]
+      return <li key={path}>
+        <button type="button" className="btn-ghost-glass turn-change-path" title={path}
+          onClick={() => onFile(path, file.changes.length > 0, proposal)}>{path}</button>
+        <DiffTotals diffs={diffs} deleted={file.proposals.reduce((lines, item) => lines + (item.removed_lines ?? 0), 0)} />
+        {file.proposals.some(item => item.operation === 'delete' && item.removed_lines === undefined) && <span className="micro">删除行数不可用</span>}
+        <span className="micro turn-change-status">{Array.from(statuses).join(' · ')}</span>
+      </li>
+    })}</ul>
+  </section>
+}
+
+export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, active, focusPath, onRollback, onClose }: {
+  focusPath?: string
   changes: CheckpointChange[]; turnId: string; sessionId: string; gatewayKey: string; active: boolean
   onRollback: (identifiers: string[]) => void; onClose: () => void
 }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [confirm, setConfirm] = useState<{ path?: string }>()
+  const focusRef = useRef<HTMLElement | null>(null)
+  useEffect(() => {
+    if (focusPath) focusRef.current?.scrollIntoView({ block: 'nearest' })
+  }, [focusPath])
   const files = new Map<string, CheckpointChange[]>()
   for (const change of changes) {
     const list = files.get(change.path) ?? []
@@ -604,11 +668,12 @@ export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, activ
     onClose={() => { if (!busy) onClose() }}>
     <div className="checkpoint-files">
       {Array.from(files, ([path, items]) => (
-        <details key={path} className="checkpoint-file">
+        <details key={path} className="checkpoint-file" open={path === focusPath || undefined}
+          ref={node => { if (path === focusPath) focusRef.current = node }}>
           <summary>{path}{items.every(item => item.undone) ? ' · 已回滚' : ''}</summary>
           {items.map(item => <div key={item.undo_id} className="checkpoint-diff">
-            <p className="micro">{item.undone ? '已回滚' : item.operation === 'create' ? '新建文件' : '修改文件'}</p>
-            <DiffBlock content={item.diff || '无逐行差异'} />
+            <p className="micro"><DiffTotals diff={fileDiff(item.diff, item.operation)} /> · {item.undone ? '已回滚' : item.operation === 'create' ? '新建文件' : '修改文件'}</p>
+            <DiffBlock content={fileDiff(item.diff, item.operation) || '无逐行差异'} interactive />
           </div>)}
           <button type="button" className="btn-soft-glass"
             disabled={active || busy || items.every(item => item.undone)}
