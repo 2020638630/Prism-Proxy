@@ -284,6 +284,11 @@ async def _loopback_client():
             await client.aclose()
 
 
+def _gateway_headers(headers, key):
+    value = key() if callable(key) else key
+    return {**headers, **({"Authorization": f"Bearer {value}"} if value else {})}
+
+
 async def _completion_frames(client, gateway, payload, headers, clock):
     with anyio.fail_after(clock.remaining()):
         outgoing = client.build_request(
@@ -1160,8 +1165,6 @@ async def _events(request, gateway, key, workspace, store, image_input):
                     definitions.extend(tool.definition for tool in mcp_tools.values())
         allowed = {tool["function"]["name"] for tool in definitions}
         headers = {"X-Session-Id": session, "X-Pi-Reasoning": "1"}
-        if key:
-            headers["Authorization"] = f"Bearer {key}"
         if workspace is not None and permission != "read_only":
             headers["X-Pi-Workspace-Write"] = "1"
         clock = _TurnClock(anyio.current_time() + _active_timeout, turn_id=turn_id)
@@ -1208,7 +1211,9 @@ async def _events(request, gateway, key, workspace, store, image_input):
                 completion = _Completion()
                 try:
                     async with aclosing(
-                        _completion_frames(client, gateway, body, headers, clock)
+                        _completion_frames(
+                            client, gateway, body, _gateway_headers(headers, key), clock
+                        )
                     ) as frames:
                         async for frame in frames:
                             for event in completion.feed(frame):
@@ -1287,7 +1292,7 @@ async def _events(request, gateway, key, workspace, store, image_input):
                     gateway,
                     base_body,
                     [*system_messages, *history],
-                    headers,
+                    _gateway_headers(headers, key),
                     clock,
                     store,
                     session,
@@ -1313,8 +1318,8 @@ async def _events(request, gateway, key, workspace, store, image_input):
             message = str(error)
         else:
             message = "Agent 无法完成本轮对话，请检查网关或工作区。"
-        if key:
-            message = message.replace(key, "[redacted]")
+        if current_key := (key() if callable(key) else key):
+            message = message.replace(current_key, "[redacted]")
         yield _frame({"error": {"message": message}})
 
 

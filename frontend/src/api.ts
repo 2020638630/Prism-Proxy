@@ -92,6 +92,18 @@ export function modelColor(modelId: string): string {
   return 'var(--model-ollama)'
 }
 
+export function localSettings<T>(path: string, gatewayKey: string, method = 'GET', body?: unknown) {
+  const token = gatewayKey.trim()
+  return api<T>(path, {
+    method,
+    headers: {
+      ...(token ? { Authorization: 'Bearer ' + token } : {}),
+      ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+    },
+    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+  })
+}
+
 export interface ProviderKeyState {
   api_key_env?: string | null
   key_configured?: boolean
@@ -114,8 +126,19 @@ export class APIError extends Error {
   }
 }
 
+export const gatewayKeyStorage = 'prism.gateway-key'
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const response = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(10000), ...init })
+  let options = init
+  if (path.startsWith('/local/') && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(init.method || '')) {
+    const headers = new Headers(init.headers)
+    if (!headers.has('Authorization')) {
+      const key = sessionStorage.getItem(gatewayKeyStorage)?.trim()
+      if (key) headers.set('Authorization', 'Bearer ' + key)
+    }
+    options = { ...init, headers, redirect: 'error' }
+  }
+  const response = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(10000), ...options })
   const data = await response.json().catch(() => null)
   if (!response.ok) {
     const detail = Array.isArray(data?.detail) ? data.detail.map((item: { msg: string }) => item.msg).join('；') : data?.detail

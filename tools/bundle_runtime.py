@@ -180,7 +180,7 @@ def interpreter(runtime: Path, target: str) -> Path:
 
 
 APP_MODULES = """
-agent_sessions agent_tools app_paths cache_metrics claude_adapter local_paths
+agent_sessions agent_tools anthropic_inbound app_paths cache_metrics claude_adapter local_paths
 local_settings mcp_client openai_compat pi_edits pi_recycle pi_runtime
 prism_gateway provider_control proxy_access sanitizer session_admission
 tool_recovery usage usage_observation usage_stats

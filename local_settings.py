@@ -15,7 +15,7 @@ from dotenv.parser import parse_stream
 from pydantic import BaseModel, ConfigDict, Field
 
 from app_paths import env_file, legacy_env_file, open_plain_read
-from local_paths import pin_directory
+from local_paths import is_plain_file, pin_directory
 
 Count = Annotated[int, Field(ge=0, le=2**53 - 1, strict=True)]
 Amount = Annotated[
@@ -161,9 +161,46 @@ def load_local_environment() -> None:
         os.environ.update(boundaries)
 
 
+def replace_pinned(directory, name: str, data: bytes) -> None:
+    try:
+        if not is_plain_file(directory.stat(name)):
+            raise ValueError("配置目标必须是普通文件。")
+    except FileNotFoundError:
+        pass
+    pending = ".prism-config-" + uuid4().hex
+    try:
+        with os.fdopen(directory.open_write(pending, exclusive=True), "wb") as stream:
+            if os.name != "nt":
+                os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name == "nt":
+            os.replace(directory.path / pending, directory.path / name)
+        else:
+            os.replace(
+                pending, name, src_dir_fd=directory._fd, dst_dir_fd=directory._fd
+            )
+    finally:
+        try:
+            directory.unlink(pending, expected=directory.stat(pending))
+        except FileNotFoundError:
+            pass
+
+
 def write_provider_key(path: Path, name: str, value: str | None) -> None:
     if editable_key_name(name) != name:
         raise ValueError("该通道的密钥变量不可通过控制台管理。")
+    _write_env_value(path, name, value)
+
+
+def write_gateway_setting(path: Path, name: str, value: str) -> None:
+    if name not in {"DEFAULT_MODEL", "PROXY_API_KEY"}:
+        raise ValueError("不支持的网关设置。")
+    _write_env_value(path, name, value)
+
+
+def _write_env_value(path: Path, name: str, value: str | None) -> None:
     with _ENV_LOCK, pin_directory(path.parent, create=True) as directory:
         previous = _read_environment(path)
         # Preserve unrelated assignments, including comments and multiline values.
@@ -178,31 +215,7 @@ def write_provider_key(path: Path, name: str, value: str | None) -> None:
                 updated += "\n"
             updated += f"{name}='{quoted}'{_MANAGED_KEY}\n"
 
-        pending = ".prism-env-" + uuid4().hex
-        try:
-            with os.fdopen(
-                directory.open_write(pending, exclusive=True), "wb"
-            ) as stream:
-                if os.name != "nt":
-                    os.fchmod(stream.fileno(), 0o600)
-                stream.write(updated.encode("utf-8"))
-                stream.flush()
-                os.fsync(stream.fileno())
-            # Replace the leaf within the pinned parent, without following it.
-            if os.name == "nt":
-                os.replace(directory.path / pending, directory.path / path.name)
-            else:
-                os.replace(
-                    pending,
-                    path.name,
-                    src_dir_fd=directory._fd,
-                    dst_dir_fd=directory._fd,
-                )
-        finally:
-            try:
-                directory.unlink(pending, expected=directory.stat(pending))
-            except FileNotFoundError:
-                pass
+        replace_pinned(directory, path.name, updated.encode("utf-8"))
         if value is None:
             os.environ.pop(name, None)
         else:

@@ -366,7 +366,7 @@ def test_provider_key_save_clear_and_no_echo(client, monkeypatch, caplog):
         "OTHER_SETTING='two\nlines'\nexport DEEPSEEK_API_KEY=fixture-old\n# keep\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(vp, "PROXY_API_KEY", "fixture-gateway")
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "key", "fixture-gateway")
     headers = {**ORIGIN, "Authorization": "Bearer fixture-gateway"}
     response = client.put(
         KEY_ROUTE, json={"api_key": " " + FIXTURE_KEY + " "}, headers=headers
@@ -457,7 +457,7 @@ def test_key_storage_rejects_unsafe_declared_variables(client, variable):
 
 
 def test_key_mutation_checks_peer_origin_and_gateway_bearer(client, monkeypatch):
-    monkeypatch.setattr(vp, "PROXY_API_KEY", "fixture-gateway")
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "key", "fixture-gateway")
     for method in ("PUT", "DELETE"):
         data = {"json": {"api_key": "fixture-input"}} if method == "PUT" else {}
         assert (
@@ -515,7 +515,7 @@ def test_failed_atomic_replacement_preserves_disk_and_process_state(
     replace = local_settings.os.replace
 
     def fail_replace(source, destination, *args, **kwargs):
-        if Path(source).name.startswith(".prism-env-"):
+        if Path(source).name.startswith(".prism-config-"):
             raise OSError("fixture-error-detail")
         return replace(source, destination, *args, **kwargs)
 

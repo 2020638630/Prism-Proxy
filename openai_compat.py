@@ -12,17 +12,30 @@ openai_compat.py
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import ipaddress
 import json
 import logging
 import os
+import re
+import socket
 import threading
+from time import monotonic
+from uuid import uuid4
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlparse, urlsplit
 
 import httpx
-from app_paths import env_file, legacy_env_file, providers_file
-from local_settings import provider_environment, write_json_atomic
+from app_paths import (
+    app_dir,
+    env_file,
+    legacy_env_file,
+    open_plain_read,
+    providers_file,
+)
+from local_paths import pin_directory
+from local_settings import provider_environment, replace_pinned, write_provider_key
 
 log = logging.getLogger("openai-compat")
 
@@ -49,29 +62,52 @@ _PASS_FIELDS = (
 )
 
 _LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+# Transition addresses can encode an IPv4 destination and bypass IPv4 policy.
+_UNSUPPORTED_TUNNELS = tuple(
+    ipaddress.ip_network(prefix)
+    for prefix in ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")
+)
 _IMAGE_FIELDS = ("prompt", "size", "n", "steps", "seed", "response_format")
 
 
 # --------------------------------------------------------------------------
 # 配置与路由
 # --------------------------------------------------------------------------
+def _providers_document(path: Path):
+    with pin_directory(path.parent) as directory:
+        with open_plain_read(directory, path.name) as stream:
+            raw = json.load(stream)
+    if not isinstance(raw, dict):
+        raise ValueError("Invalid providers file")
+    return raw
+
+
 def load_providers(path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
-    p = path or CONFIG_FILE
     try:
-        with open(p, encoding="utf-8") as f:
-            raw = json.load(f) or {}
+        raw = _providers_document(Path(path or CONFIG_FILE).absolute())
     except (OSError, ValueError):
         return {}
     out: Dict[str, Dict[str, Any]] = {}
     for name, cfg in raw.items():
         if name.startswith("_") or not isinstance(cfg, dict):
             continue
-        # Keep the new catalog separate so an older running proxy cannot pick
-        # up these names as compatible-channel short names during a hot reload.
         if name == "aistudio" and isinstance(cfg.get("native_chat_models"), list):
             cfg = {**cfg, "models": cfg["native_chat_models"]}
         out[name] = cfg
     return out
+
+
+@contextmanager
+def _edit_providers():
+    path = Path(CONFIG_FILE).absolute()
+    with _PROVIDER_WRITE_LOCK, pin_directory(path.parent) as directory:
+        with open_plain_read(directory, path.name) as stream:
+            raw = json.load(stream)
+        if not isinstance(raw, dict):
+            raise ValueError("Invalid providers file")
+        yield raw
+        data = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        replace_pinned(directory, path.name, data.encode("utf-8"))
 
 
 def _usable(cfg: Dict[str, Any]) -> bool:
@@ -80,11 +116,7 @@ def _usable(cfg: Dict[str, Any]) -> bool:
 
 def set_provider_models(name: str, models: list[str]) -> None:
     """Edit only the configured model list, preserving endpoints and credentials."""
-    with _PROVIDER_WRITE_LOCK:
-        path = Path(CONFIG_FILE)
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ValueError("Invalid providers file")
+    with _edit_providers() as raw:
         if name.startswith("_") or not isinstance(raw.get(name), dict):
             raise KeyError(name)
         field = (
@@ -93,7 +125,104 @@ def set_provider_models(name: str, models: list[str]) -> None:
             else "models"
         )
         raw[name][field] = list(dict.fromkeys(models))
-        write_json_atomic(path, raw)
+
+
+class CustomConflict(ValueError):
+    pass
+
+
+def _custom_key_name(value):
+    return isinstance(value, str) and re.fullmatch(r"CUSTOM_[A-F0-9]{32}_KEY", value)
+
+
+def change_custom_provider(name, data=None, *, create=False, clear_key=False):
+    """Commit a new credential slot before publishing a changed endpoint."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,39}", name):
+        raise ValueError
+    source = Path(CONFIG_FILE).absolute()
+    template = app_dir() / "providers.json"
+    reserved = (
+        _providers_document(template)
+        if template != source and template.exists()
+        else {}
+    )
+    if name in reserved or name in {
+        "aistudio",
+        "vertex",
+        "vertex-maas",
+        "colab-image",
+        "anthropic",
+    }:
+        raise CustomConflict
+    pending = obsolete = None
+    try:
+        with _edit_providers() as raw:
+            previous = raw.get(name)
+            if create and name in raw:
+                raise CustomConflict
+            if not create and not isinstance(previous, dict):
+                raise KeyError(name)
+            if not create and previous.get("custom") is not True:
+                raise CustomConflict
+            previous = previous or {}
+            original_key = previous.get("api_key_env")
+            if data is None:
+                del raw[name]
+                if clear_key and _custom_key_name(original_key):
+                    obsolete = original_key
+            else:
+                base = custom_base_url(data["base_url"])
+                old_key = _api_key(previous)
+                changed = bool(previous and base != previous.get("base_url"))
+                replacement = data.get("api_key")
+                if replacement and not re.fullmatch(r"[!-~]{1,4096}", replacement):
+                    raise ValueError("上游 Key 格式无效。")
+                action = data.get("key_action", "keep")
+                if (
+                    changed
+                    and old_key
+                    and not replacement
+                    and action not in {"reuse", "clear"}
+                ):
+                    raise CustomConflict(
+                        "换址前请选择重新录入、清除或明确复用上游 Key。"
+                    )
+                cfg = {
+                    **previous,
+                    "custom": True,
+                    "base_url": base,
+                    "display_name": data["display_name"],
+                }
+                cfg.setdefault("api_key_env", "CUSTOM_" + uuid4().hex.upper() + "_KEY")
+                if replacement or action == "clear":
+                    candidate = "CUSTOM_" + uuid4().hex.upper() + "_KEY"
+                    # A fresh slot prevents a concurrent request using the old URL
+                    # from reading the new URL's credential.
+                    if replacement:
+                        write_provider_key(
+                            Path(ENV_FILE).absolute(), candidate, replacement
+                        )
+                        pending = candidate
+                    cfg["api_key_env"] = candidate
+                    cfg.pop("api_key", None)
+                    if _custom_key_name(original_key):
+                        obsolete = original_key
+                raw[name] = cfg
+                if "models" in data:
+                    cfg["models"] = list(dict.fromkeys(data["models"]))
+    except BaseException:
+        if pending:
+            _remove_custom_key(pending)
+        raise
+    return not obsolete or _remove_custom_key(obsolete)
+
+
+def _remove_custom_key(variable):
+    try:
+        write_provider_key(Path(ENV_FILE).absolute(), variable, None)
+    except (OSError, ValueError):
+        return False
+    return True
 
 
 def resolve(
@@ -114,14 +243,22 @@ def resolve(
         name, rest = model.split("/", 1)
         cfg = providers.get(name)
         if cfg is not None and rest:
+            if cfg.get("custom") is True and cfg.get("image_generation") is True:
+                return None
             if _usable(cfg):
+                if cfg.get("custom") is True and rest not in (cfg.get("models") or ()):
+                    return None
                 return name, rest, cfg
             log.warning("provider %s 未配置 base_url，跳过", name)
             return None
 
     for name, cfg in providers.items():
         # AI Studio requires the explicit prefix and its native Gemini adapter.
-        if name == "aistudio" or not _usable(cfg):
+        if (
+            name == "aistudio"
+            or not _usable(cfg)
+            or (cfg.get("custom") is True and cfg.get("image_generation") is True)
+        ):
             continue
         if model in (cfg.get("models") or []):
             return name, model, cfg
@@ -162,6 +299,8 @@ def _env_file_values() -> Dict[str, str]:
 def _api_key(cfg: Dict[str, Any]) -> str:
     """key 优先取 .env（支持热更新），其次进程环境变量，最后配置里的内联值。"""
     env_name = (cfg.get("api_key_env") or "").strip()
+    if cfg.get("custom") is True and not _custom_key_name(env_name):
+        return ""
     if env_name:
         values = _env_file_values()
         if env_name in values:
@@ -179,6 +318,10 @@ def _env_value(name: str) -> str:
 def _headers(cfg: Dict[str, Any]) -> Dict[str, str]:
     key = _api_key(cfg)
     headers = {"Content-Type": "application/json"}
+    if cfg.get("custom") is True:
+        if key:
+            headers["Authorization"] = "Bearer " + key
+        return headers
     if key:
         header = cfg.get("api_key_header") or "Authorization"
         headers[header] = "Bearer " + key if header.lower() == "authorization" else key
@@ -324,6 +467,132 @@ def _proxy_for(url: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[str]:
     ).strip() or None
 
 
+def custom_base_url(value: str) -> str:
+    if (
+        len(value) > 500
+        or re.search(r"[\x00-\x20\x7f\\?#%{}]", value)
+        or not value.isascii()
+    ):
+        raise ValueError("通道地址无效。")
+    parts = urlsplit(value)
+    host = parts.hostname
+    if (
+        parts.scheme not in {"http", "https"}
+        or not host
+        or parts.username is not None
+        or parts.port == 0
+        or not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?|[0-9a-f:]+)", host)
+        or any(segment in {".", ".."} for segment in parts.path.split("/"))
+    ):
+        raise ValueError("通道地址无效。")
+    local = host in {"localhost", "127.0.0.1", "::1"}
+    if parts.scheme == "http" and not local:
+        raise ValueError("公网通道须使用 HTTPS，HTTP 仅用于本机回环。")
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if local and port == int(os.getenv("PROXY_PORT", "4000") or "4000"):
+        raise ValueError("通道不可指向 Prism 自身。")
+    return str(httpx.URL(value)).rstrip("/")
+
+
+def _destination(url, *, listener_port=None):
+    url = httpx.URL(custom_base_url(url))
+    host = url.host
+    port = url.port or (443 if url.scheme == "https" else 80)
+    local = host in {"localhost", "127.0.0.1", "::1"}
+    # Localhost is explicitly confined to loopback; other hostnames cannot
+    # opt into local access by returning a loopback DNS answer.
+    if local and port == listener_port:
+        raise ValueError("通道不可指向 Prism 自身。")
+    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    addresses = [ipaddress.ip_address(item[4][0]) for item in answers]
+    if not addresses or any(
+        (
+            not address.is_loopback
+            if local
+            else (
+                not address.is_global
+                or address.is_multicast
+                or address.is_reserved
+                or getattr(address, "ipv4_mapped", None) is not None
+                or any(address in network for network in _UNSUPPORTED_TUNNELS)
+            )
+        )
+        for address in addresses
+    ):
+        raise ValueError("通道解析到不允许的地址。")
+    addresses.sort(key=lambda address: address.version)
+    # Connect to the checked numeric IP. Preserve HTTP authority and the TLS
+    # server name so certificate validation still uses the configured hostname.
+    authority = url.netloc.decode("ascii")
+    return url.copy_with(host=str(addresses[0])), authority, host
+
+
+def _custom_request(client, method, url, cfg, payload=None):
+    destination, authority, host = _destination(
+        url, listener_port=cfg.get("_listener_port")
+    )
+    headers = {
+        name: value
+        for name, value in _headers(cfg).items()
+        if name.lower() not in {"host", "accept-encoding"}
+    }
+    headers.update({"Host": authority, "Accept-Encoding": "identity"})
+    return client.build_request(
+        method,
+        destination,
+        json=payload,
+        headers=headers,
+        extensions={"sni_hostname": host},
+    )
+
+
+def _custom_response(response):
+    if not response.is_success:
+        raise httpx.HTTPStatusError(
+            "Custom upstream rejected the request",
+            request=response.request,
+            response=response,
+        )
+
+
+def fetch_models(cfg):
+    base = (cfg.get("base_url") or "").rstrip("/")
+    deadline = monotonic() + 5
+    with httpx.Client(
+        trust_env=False, follow_redirects=False, timeout=httpx.Timeout(2.5)
+    ) as client:
+        request = _custom_request(client, "GET", base + "/models", cfg)
+        response = client.send(request, stream=True)
+        try:
+            _custom_response(response)
+            if (
+                response.headers.get("content-encoding", "identity").lower()
+                != "identity"
+            ):
+                raise ValueError
+            content = bytearray()
+            for chunk in response.iter_raw():
+                if monotonic() > deadline or len(content) + len(chunk) > 1024 * 1024:
+                    raise ValueError
+                content.extend(chunk)
+        finally:
+            response.close()
+    data = json.loads(content)
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise ValueError
+    models = {}
+    for item in data["data"]:
+        model = item.get("id") if isinstance(item, dict) else None
+        if isinstance(model, str) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,199}", model
+        ):
+            models.setdefault(model, None)
+            if len(models) == 200:
+                break
+    key = _api_key(cfg)
+    return [model for model in models if not key or key not in model]
+
+
 def _timeout() -> float:
     try:
         return float(os.getenv("COMPAT_TIMEOUT", "600") or 600)
@@ -337,7 +606,7 @@ def _client(
     *,
     timeout: Optional[httpx.Timeout] = None,
 ) -> httpx.Client:
-    proxy = _proxy_for(url, cfg)
+    proxy = None if (cfg or {}).get("custom") is True else _proxy_for(url, cfg)
     kwargs: Dict[str, Any] = {
         "timeout": _timeout() if timeout is None else timeout,
         "trust_env": False,
@@ -373,6 +642,13 @@ def _check(r: Any) -> None:
 
 def post_json(cfg: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
     url = _url(cfg)
+    if cfg.get("custom") is True:
+        with httpx.Client(
+            trust_env=False, follow_redirects=False, timeout=_timeout()
+        ) as c:
+            r = c.send(_custom_request(c, "POST", url, cfg, payload))
+            _custom_response(r)
+            return r.json()
     with _client(url, cfg) as c:
         r = c.post(url, json=payload, headers=_headers(cfg))
     _check(r)
@@ -426,16 +702,28 @@ def iter_chunks(
     """逐条吐出上游的 SSE 数据（已解析成 dict），遇到 [DONE] 结束。"""
     url = _url(cfg)
     with _client(url, cfg) as c:
+        if cfg.get("custom") is True:
+            r = c.send(_custom_request(c, "POST", url, cfg, payload), stream=True)
+            try:
+                _custom_response(r)
+                yield from _sse_json(r)
+            finally:
+                r.close()
+            return
         with c.stream("POST", url, json=payload, headers=_headers(cfg)) as r:
             _check(r)
-            for line in r.iter_lines():
-                line = (line or "").strip()
-                if not line or not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    return
-                try:
-                    yield json.loads(data)
-                except ValueError:
-                    continue
+            yield from _sse_json(r)
+
+
+def _sse_json(response):
+    for line in response.iter_lines():
+        line = (line or "").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            yield json.loads(data)
+        except ValueError:
+            continue

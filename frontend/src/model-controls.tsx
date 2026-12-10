@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Activity } from 'lucide-react'
-import { APIError, api, message, modelColor, phaseLabel, type Health } from './api'
+import { gatewayKeyStorage, APIError, api, message, modelColor, phaseLabel, type Health } from './api'
 import { modelPlatforms, type Inventory } from './model-catalog'
 import { ChoicePopup, Notice, Sheet, type Choice } from './ui'
 
@@ -30,7 +30,6 @@ export function ModelCombobox({ inventory, model, setModel, disabled, includeIma
 }
 
 const recentModelsKey = 'prism.recent-models'
-const gatewayKeyStorage = 'prism.gateway-key'
 const gatewayKeyChange = 'prism-gateway-key-change'
 const gatewaySettings = '/model-settings?tab=channels&gateway=key'
 

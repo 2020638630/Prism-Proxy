@@ -2319,3 +2319,10 @@ html[data-contrast="high"] .md-pre :is(.hljs-comment, .hljs-string) { font-style
 html[data-tauri="true"][data-platform="macos"] { --caption-safe: 0px; }
 html[data-tauri="true"][data-platform="macos"] .top-bar { padding-left: 78px; }
 html[data-tauri="true"][data-platform="macos"] .desktop-caption { display: none; }
+
+.m9-discovered, .m9-client { min-width: 0; overflow-wrap: anywhere; }
+.m9-discovered { display: grid; gap: 8px; max-height: 18rem; overflow: auto; border: 1px solid var(--data-border); border-radius: 8px; }
+.m9-discovered label { display: flex; align-items: baseline; gap: 8px; }
+.m9-client { padding: 12px; }
+.m9-client summary { cursor: pointer; }
+.m9-client pre { white-space: pre-wrap; overflow-wrap: anywhere; }

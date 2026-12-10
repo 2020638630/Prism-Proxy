@@ -1,6 +1,6 @@
 # API 参考
 
-默认服务地址为 `http://127.0.0.1:4000`。OpenAI 兼容客户端使用带 `/v1` 的 Base URL。若设置了 `PROXY_API_KEY`，向 `/v1/*` 发送 `Authorization: Bearer <网关 Key>`。下列 PowerShell 示例假定网关仅监听本机。
+默认服务地址为 `http://127.0.0.1:4000`。OpenAI 兼容客户端使用带 `/v1` 的 Base URL。若设置了 `PROXY_API_KEY`，向 `/v1/*` 发送 `Authorization: Bearer <网关 Key>`。Anthropic Messages 也接受 `x-api-key`。下列 PowerShell 示例假定网关仅监听本机。
 
 ## 模型发现与推理
 
@@ -122,3 +122,26 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 ```
 
 建议可能是改用工具、重试、暂停或不给出明确建议，执行权限仍由调用方判断。聊天中的自动建议与单轮工具过滤使用独立配置，见 [运行手册](OPERATIONS.md#工具恢复)。
+
+## Anthropic Messages 入站
+
+`POST /v1/messages` 支持文本、系统提示、流式及非流式、自定义客户端工具与工具结果。Anthropic SDK 的 Base URL 为 `http://127.0.0.1:4000`。请求带 `model` 与正整数 `max_tokens`，使用模型目录中的 ID 或已配置的别名。`model: "default"` 使用当前默认模型，未知模型返回 404。如果同时发送 Bearer 与 `x-api-key`，两者必须一致。
+
+转译路径暂不支持 Anthropic 签名 thinking、服务端工具或非文本消息。缓存控制提示由网关忽略，响应只返回上游可核实的缓存用量。`/v1/messages/count_tokens` 暂未提供。Claude Code 的配置可在控制台复制，客户端直连情况以实测记录为准。
+
+## 网关设置与自定义通道
+
+配置写入要求本机同源，启用网关 Key 后须携带当前 Bearer 凭据。
+
+| 接口 | 参数或用途 |
+|---|---|
+| `GET /local/gateway-settings` | 默认模型、鉴权启用状态、清除资格和配置优先级 |
+| `PUT /local/gateway-settings/default-model` | `{"default_model":"通道/模型"}` |
+| `PUT /local/gateway-settings/proxy-key` | `{"api_key":"<新网关 Key>"}` |
+| `DELETE /local/gateway-settings/proxy-key` | 符合监听与 CORS 条件时清除网关 Key |
+| `POST /local/provider-settings/custom` | `name`、`display_name`、`base_url`，可选 `models` 和 `api_key` |
+| `PUT /local/provider-settings/custom/{name}` | 编辑显示名和地址。换址时可设置新 Key、`key_action: "clear"` 或明确传 `confirm_reuse_key_for_new_url: true` |
+| `DELETE /local/provider-settings/custom/{name}` | 删除自定义通道，可用 `?clear_key=true` 同时清除密钥 |
+| `POST /local/provider-settings/{name}/fetch-models` | 只读拉取兼容通道的上游模型候选，由用户选择保存 |
+
+密钥修改响应仅包含状态。控制台保存新网关 Key 后会更新当前标签页的凭据。

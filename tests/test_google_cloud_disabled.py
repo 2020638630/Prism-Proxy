@@ -8,7 +8,9 @@ import prism_gateway as vp
 @pytest.fixture
 def disabled_vertex(monkeypatch):
     monkeypatch.setenv("VERTEX_ENABLED", "0")
-    monkeypatch.setattr(vp, "DEFAULT_MODEL", "aistudio/gemini-3.8-flash")
+    monkeypatch.setattr(
+        vp.GATEWAY_SETTINGS, "default_model", "aistudio/gemini-3.8-flash"
+    )
 
     def unexpected(*args, **kwargs):
         pytest.fail("A disabled Vertex route reached upstream code")

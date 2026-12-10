@@ -93,6 +93,8 @@ async function testConsole() {
   let rollbackCalls = 0
   let fallbackRequests = 0
   let statsReads = 0
+  let activeGatewayKey = "browser-old-fixture"
+  let modelProbe = 0
   const providerFixture = {
     name: 'fixture', models: ['fixture/text'], upstream_models: ['text'], configured: true, enabled: true, kind: 'chat',
     backup_key_count: 2, fallback_models: ['fixture/backup-first', 'fixture/backup-second'],
@@ -115,7 +117,24 @@ async function testConsole() {
   const fixtureResponse = (value: unknown) => Response.json(value)
   window.fetch = async (input, init) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : new URL(input.url).pathname
-    if (path === '/healthz' || path === '/local/colab-health') return fixtureResponse({ phase: 'idle' })
+    if (path === '/healthz' || path === '/local/colab-health') return fixtureResponse({ ok: true, phase: 'idle' })
+    const gatewayFixture = () => ({ default_model: 'fixture/text', proxy_key_configured: true, can_clear_proxy_key: true })
+    if (path === '/local/gateway-settings') return fixtureResponse(gatewayFixture())
+    if (path === '/local/gateway-settings/proxy-key') {
+      check(new Headers(init?.headers).get('Authorization') === 'Bearer browser-old-fixture', 'Key rotation must use the current credential')
+      check(init?.method === 'PUT', 'Key rotation uses the wrong method')
+      activeGatewayKey = JSON.parse(String(init?.body)).api_key
+      return fixtureResponse(gatewayFixture())
+    }
+    if (path === '/v1/models') {
+      check(new Headers(init?.headers).get('Authorization') === 'Bearer ' + activeGatewayKey, 'Probe did not use the rotated credential')
+      modelProbe++
+      return fixtureResponse({ data: [{ id: 'fixture/text' }] })
+    }
+    if (path === '/local/provider-settings/fixture/fetch-models') {
+      check(init?.method === 'POST' && new Headers(init?.headers).get('Authorization') === 'Bearer ' + activeGatewayKey, 'Model discovery is not authenticated')
+      return fixtureResponse({ models: ['text', 'from-discovery'] })
+    }
     if (path === '/local/provider-settings') return fixtureResponse({ providers: [providerFixture], native_models: ['mock'] })
     if (path.startsWith('/stats?')) {
       statsReads++
@@ -158,6 +177,7 @@ async function testConsole() {
   }
   history.replaceState(null, '', '/model-settings?tab=chat')
   sessionStorage.setItem('prism.pi-session', sourceId)
+  sessionStorage.setItem('prism.gateway-key', activeGatewayKey)
   const click = async (read: () => HTMLElement | null | undefined, label: string) =>
     (await waitFor(read, label)).click()
   const button = (text: string) => Array.from(document.querySelectorAll('button'))
@@ -244,12 +264,33 @@ async function testConsole() {
     check(Array.from(config.querySelectorAll('li'), item => item.textContent).join(',') ===
       'fixture/backup-first,fixture/backup-second', 'Fallback model order changed')
     check(!config.querySelector('input,textarea'), 'Fallback settings must be read only')
+    await click(() => button('取消'), 'Model sheet did not offer a close action')
+    await click(() => rootNode.querySelector('.gateway-key-settings summary'), 'Gateway settings panel missing')
+    const secret = await waitFor(() => rootNode.querySelector<HTMLInputElement>('.gateway-key-settings input[autocomplete="new-password"]'), 'Server key form missing')
+    fill(secret, 'browser-new-fixture')
+    await click(() => button('保存服务端 Key'), 'Server key could not be rotated')
+    await waitFor(() => sessionStorage.getItem('prism.gateway-key') === 'browser-new-fixture', 'Tab did not switch credentials after successful rotation')
+    await click(() => Array.from(rootNode.querySelectorAll<HTMLElement>('summary')).find(node => node.textContent === '客户端接入'), 'Client connection panel missing')
+    const cards = Array.from(rootNode.querySelectorAll('.m9-client'))
+    check(cards.length === 6 && cards.some(card => card.textContent?.includes('CodeBuddy / WorkBuddy')), 'Client templates are incomplete')
+    check(cards.every(card => !card.textContent?.includes(activeGatewayKey)), 'A client template exposed the gateway key')
+    await click(() => button('本机端点自检'), 'Local probe missing')
+    await waitFor(() => modelProbe === 1 && rootNode.textContent?.includes('鉴权与模型列表读取通过'), 'Local endpoint probe did not complete')
+    await click(() => button('管理模型'), 'Provider model editor did not reopen')
+    await click(() => button('拉取上游模型'), 'Model discovery action missing')
+    const model = await waitFor(() => Array.from(document.querySelectorAll('fieldset label'))
+      .find(label => label.textContent?.includes('from-discovery'))?.querySelector('input'), 'Discovered model missing')
+    model.click()
+    await click(() => button('合并所选'), 'Model selection could not be merged')
+    const list = document.querySelector<HTMLTextAreaElement>('[role="dialog"] textarea')
+    check(list?.value === 'text\nfrom-discovery', 'Discovery did not merge without duplicates')
   } finally {
     root.unmount()
     rootNode.remove()
     window.fetch = originalFetch
     window.matchMedia = originalMatch
     sessionStorage.removeItem('prism.pi-session')
+    sessionStorage.removeItem('prism.gateway-key')
   }
 }
 

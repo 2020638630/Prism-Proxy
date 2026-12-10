@@ -13,7 +13,7 @@ def gateway(tmp_path, monkeypatch):
     monkeypatch.setenv("LIMIT_MODE", "warn")
     monkeypatch.delenv("VERTEX_EXTRA_MODELS", raising=False)
     monkeypatch.delenv("UNKNOWN_MODEL_FALLBACK", raising=False)
-    monkeypatch.setattr(vp, "DEFAULT_MODEL", "gemini-2.5-pro")
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "default_model", "gemini-2.5-pro")
     monkeypatch.setattr(vp, "USAGE", Usage(str(tmp_path / "ledger")))
     monkeypatch.setattr(
         vp.compat,
@@ -148,7 +148,7 @@ def test_explicit_native_ai_studio_names_still_route(gateway):
 
 def test_configured_default_extra_model_and_legacy_opt_out(gateway, monkeypatch):
     send, calls = gateway
-    monkeypatch.setattr(vp, "DEFAULT_MODEL", "my-deployed-model")
+    monkeypatch.setattr(vp.GATEWAY_SETTINGS, "default_model", "my-deployed-model")
     monkeypatch.setenv("VERTEX_EXTRA_MODELS", "another-deployed-model")
     assert send(None).status_code == 200
     assert send("another-deployed-model").status_code == 200

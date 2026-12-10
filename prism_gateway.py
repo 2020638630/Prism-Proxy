@@ -16,7 +16,6 @@ import base64
 from contextlib import asynccontextmanager
 from difflib import get_close_matches
 import itertools
-from hmac import compare_digest
 from html import escape as html_escape
 import json
 import logging
@@ -42,6 +41,7 @@ from local_settings import (
     ModelPriceSettings,
     editable_key_name,
     load_local_environment,
+    write_gateway_setting,
     write_provider_key,
 )
 
@@ -67,11 +67,15 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
+import anthropic_inbound
 from agent_sessions import SESSIONS
 import agent_tools
 from local_paths import is_plain_directory, is_plain_file, pin_directory
 import pi_runtime
 from proxy_access import (
+    GatewaySettings,
+    anthropic_error,
+    authorized,
     ObservedCORSMiddleware,
     ProxyAccessMiddleware,
     RejectedOriginLog,
@@ -190,7 +194,10 @@ USAGE.touch_alive(force=True)  # 启动即落一次心跳，区分「没运行�
 
 HOST = os.getenv("PROXY_HOST", "127.0.0.1")
 PORT = int(os.getenv("PROXY_PORT", "4000") or 4000)
-DEFAULT_MODEL = os.getenv("DEFAULT_MODEL") or "aistudio/gemini-3.8-flash"
+GATEWAY_SETTINGS = GatewaySettings(
+    os.getenv("PROXY_API_KEY", "").strip(),
+    os.getenv("DEFAULT_MODEL") or "aistudio/gemini-3.8-flash",
+)
 DEFAULT_BRIDGE_SEARCH_MODEL = "gemini-3.5-flash-lite"
 MAAS_SOURCE_MODEL = "deepseek-v4.1-flash-maas-no-read-image"
 
@@ -436,11 +443,15 @@ STUDIO_SHARE = StudioShareRuntime(
 )
 atexit.register(STUDIO_SHARE.shutdown)
 atexit.register(COLAB_RUNTIME.shutdown)
-PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
+_CORS_ORIGINS = os.getenv("CORS_ORIGINS", "")
 
 
-def _install_access_policy(app: FastAPI, key: str, origins_value: str) -> None:
-    origins = configured_origins(origins_value, key)
+def _install_access_policy(
+    app: FastAPI, key: str | GatewaySettings, origins_value: str
+) -> None:
+    origins = configured_origins(
+        origins_value, key.current_key() if isinstance(key, GatewaySettings) else key
+    )
     rejected_origins = RejectedOriginLog()
     app.add_middleware(
         ProxyAccessMiddleware,
@@ -459,7 +470,7 @@ def _install_access_policy(app: FastAPI, key: str, origins_value: str) -> None:
         )
 
 
-_install_access_policy(app, PROXY_API_KEY, os.getenv("CORS_ORIGINS", ""))
+_install_access_policy(app, GATEWAY_SETTINGS, _CORS_ORIGINS)
 
 
 # --------------------------------------------------------------------------
@@ -1196,11 +1207,12 @@ def clamp_output_tokens(value: Any, model: str) -> Any:
 
 
 def _model_name(name: Optional[str]) -> str:
-    name = (name or DEFAULT_MODEL).strip()
+    default = GATEWAY_SETTINGS.default_model
+    name = (name or default).strip()
     for prefix in ("google/", "models/", "vertex_ai/", "vertex/"):
         if name.startswith(prefix):
             name = name[len(prefix) :]
-    return name or DEFAULT_MODEL
+    return name or default
 
 
 def normalize_model(name: Optional[str]) -> str:
@@ -1684,7 +1696,10 @@ def _err(message: str, status: int = 500, etype: str = "proxy_error") -> JSONRes
 
 @app.exception_handler(ProviderStateError)
 async def _provider_state_error(request: Request, exc: ProviderStateError):
-    return _err("无法读取通道开关配置，请检查 data/provider-switches.json。", 503)
+    message = "无法读取通道开关配置，请检查 data/provider-switches.json。"
+    if request.url.path.rstrip("/") == "/v1/messages":
+        return anthropic_error(503, message)
+    return _err(message, 503)
 
 
 @app.exception_handler(RequestValidationError)
@@ -1875,6 +1890,7 @@ async def _compat_completions(
     observation: RequestObservation,
     *,
     trace_pi_writes: bool = False,
+    anthropic: bool = False,
 ):
     cid = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -1950,10 +1966,13 @@ async def _compat_completions(
             if backup is None:
                 status = upstream_status(exc)
                 log.warning("兼容通道请求失败 status=%s", status or "transport")
+                mapped_status = status if anthropic and status in {429, 503} else 502
                 observation.finish(
-                    False, "upstream_error:" + type(exc).__name__, status_code=502
+                    False,
+                    "upstream_error:" + type(exc).__name__,
+                    status_code=mapped_status,
                 )
-                return _err(_compat_err(exc), 502, "upstream_error")
+                return _err(_compat_err(exc), mapped_status, "upstream_error")
             try:
                 USAGE.check_fallback()
             except BudgetExceeded as denied:
@@ -2645,7 +2664,7 @@ async def pi_chat(body: pi_runtime.PiRequest, request: Request):
         return pi_runtime.stream_pi(
             body,
             gateway,
-            PROXY_API_KEY,
+            GATEWAY_SETTINGS.current_key,
             workspace,
             store=SESSIONS,
             image_input=_pi_image_input(body.model),
@@ -2916,8 +2935,8 @@ async def pi_compact(session_id: uuid.UUID, body: PiCompactRequest, request: Req
                     source[:40_000] + "\n[中间历史因长度限制省略]\n" + source[-160_000:]
                 )
             headers = {"x-session-id": identifier}
-            if PROXY_API_KEY:
-                headers["Authorization"] = f"Bearer {PROXY_API_KEY}"
+            if key := GATEWAY_SETTINGS.current_key():
+                headers["Authorization"] = f"Bearer {key}"
             async with httpx.AsyncClient(timeout=110, trust_env=False) as client:
                 response = await client.post(
                     f"{gateway}/chat/completions",
@@ -3005,8 +3024,14 @@ def _provider_availability(name: str, cfg: dict) -> dict:
     has_backup = supports_backups and any(
         compat._env_value(variable) for variable in backup_key_names(cfg)
     )
-    requires_key = name != "colab-image" and bool(
-        key_env or cfg.get("api_key") or (supports_backups and backup_key_names(cfg))
+    requires_key = (
+        name != "colab-image"
+        and cfg.get("custom") is not True
+        and bool(
+            key_env
+            or cfg.get("api_key")
+            or (supports_backups and backup_key_names(cfg))
+        )
     )
     return {
         "configured": bool((cfg.get("base_url") or "").strip())
@@ -3015,6 +3040,13 @@ def _provider_availability(name: str, cfg: dict) -> dict:
         "key_configured": has_primary,
         "key_required": requires_key,
     }
+
+
+def _safe_custom_url(cfg):
+    try:
+        return bool(compat.custom_base_url(cfg.get("base_url") or ""))
+    except (ValueError, TypeError):
+        return False
 
 
 @app.get("/local/provider-settings")
@@ -3038,6 +3070,17 @@ def provider_settings(request: Request):
                 {
                     "name": name,
                     "models": [f"{name}/{m}" for m in cfg.get("models") or []],
+                    **(
+                        {
+                            "custom": True,
+                            "display_name": cfg.get("display_name", name),
+                            "base_url": (
+                                cfg.get("base_url") if _safe_custom_url(cfg) else ""
+                            ),
+                        }
+                        if cfg.get("custom") is True
+                        else {}
+                    ),
                     "upstream_models": cfg.get("models") or [],
                     **_provider_availability(name, cfg),
                     "enabled": name not in disabled,
@@ -3087,8 +3130,8 @@ def provider_settings(request: Request):
 
 @app.put("/local/provider-settings/{name}")
 def set_provider_enabled(name: str, req: ProviderSwitchRequest, request: Request):
-    if not _can_manage_providers(request):
-        return _err("模型管理仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     cfg = compat.load_providers().get(name) if compat else None
     if cfg and _vertex_provider_disabled(name, cfg):
         return _vertex_disabled_error()
@@ -3103,8 +3146,8 @@ def set_provider_enabled(name: str, req: ProviderSwitchRequest, request: Request
 
 @app.put("/local/provider-settings/{name}/models")
 def set_provider_models(name: str, req: ModelListSettings, request: Request):
-    if not _can_manage_providers(request):
-        return _err("模型配置仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     if not compat:
         return _err("兼容通道不可用", 503)
     cfg = compat.load_providers().get(name)
@@ -3119,16 +3162,283 @@ def set_provider_models(name: str, req: ModelListSettings, request: Request):
     return {"name": name}
 
 
-def _provider_key_access(request: Request) -> JSONResponse | None:
+def _local_management_access(request: Request) -> JSONResponse | None:
     if not _can_manage_providers(request):
-        return _err("密钥配置仅限本机同源访问", 403, "permission_error")
-    if PROXY_API_KEY:
-        scheme, _, token = request.headers.get("authorization", "").partition(" ")
-        if scheme.lower() != "bearer" or not compare_digest(
-            token.encode("latin-1"), PROXY_API_KEY.encode("utf-8")
+        response = _err("网关管理仅限本机同源访问", 403, "permission_error")
+    elif not authorized(request.headers, GATEWAY_SETTINGS.current_key()):
+        response = ProxyAccessMiddleware.error(401, "需要有效的网关 Bearer 凭据。")
+    else:
+        return None
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+def _custom_change(name, payload=None, *, create=False, clear_key=False):
+    try:
+        cleaned = compat.change_custom_provider(
+            name, payload, create=create, clear_key=clear_key
+        )
+    except compat.CustomConflict as exc:
+        return _err(
+            str(exc) or "通道标识已占用或属于内置通道。", 409, "invalid_request_error"
+        )
+    except KeyError:
+        return _err("通道不存在。", 404, "invalid_request_error")
+    except ValueError:
+        return _err("通道标识或地址无效。", 400, "invalid_request_error")
+    except OSError:
+        return _err("无法保存通道配置。", 503)
+    return {"ok": True, "key_cleanup_pending": not cleaned}
+
+
+async def _custom_payload(request: Request, *, create: bool):
+    try:
+        payload = await _local_json(request, 65536)
+        fields = {
+            "display_name",
+            "base_url",
+            "models",
+            "api_key",
+            "key_action",
+            "confirm_reuse_key_for_new_url",
+        }
+        if create:
+            fields.add("name")
+        if set(payload) - fields:
+            raise ValueError
+        name = payload.get("name")
+        if create and not isinstance(name, str):
+            raise ValueError
+        label, base = payload.get("display_name"), payload.get("base_url")
+        key = payload.get("api_key")
+        action = payload.get("key_action", "keep")
+        confirm = payload.get("confirm_reuse_key_for_new_url", False)
+        if (
+            not isinstance(label, str)
+            or not label.strip()
+            or len(label) > 80
+            or any(not char.isprintable() for char in label)
+            or not isinstance(base, str)
+            or type(confirm) is not bool
+            or action not in ("keep", "reuse", "clear")
+            or (
+                key is not None
+                and (
+                    not isinstance(key, str)
+                    or not re.fullmatch(r"[!-~]{1,4096}", key)
+                    or action != "keep"
+                    or confirm
+                )
+            )
+            or (action == "clear" and confirm)
         ):
-            return ProxyAccessMiddleware.error(401, "需要有效的网关 Bearer 凭据。")
-    return None
+            raise ValueError
+        payload["display_name"] = label.strip()
+        if confirm:
+            payload["key_action"] = "reuse"
+        if "models" in payload:
+            payload["models"] = ModelListSettings(models=payload["models"]).models
+        return payload
+    except (ValueError, RecursionError, ClientDisconnect):
+        return None
+
+
+@app.post("/local/provider-settings/custom")
+@app.put("/local/provider-settings/custom/{name}")
+async def save_custom_provider(request: Request, name: str | None = None):
+    if rejected := _local_management_access(request):
+        return rejected
+    create = name is None
+    payload = await _custom_payload(request, create=create)
+    if payload is None:
+        return _err("自定义通道配置无效。", 400, "invalid_request_error")
+    if create:
+        name = payload.pop("name")
+    # Also exclude the actual accepted socket port for ASGI dev deployments.
+    server = request.scope.get("server")
+    try:
+        base = compat.custom_base_url(payload["base_url"])
+        url = httpx.URL(base)
+        if (
+            server
+            and url.host in {"127.0.0.1", "::1", "localhost"}
+            and (url.port or (443 if url.scheme == "https" else 80)) == server[1]
+        ):
+            raise ValueError
+    except ValueError:
+        return _err("通道地址无效或指向当前 Prism。", 400, "invalid_request_error")
+    return await run_in_threadpool(lambda: _custom_change(name, payload, create=create))
+
+
+@app.delete("/local/provider-settings/custom/{name}")
+def remove_custom_provider(request: Request, name: str, clear_key: bool = False):
+    if rejected := _local_management_access(request):
+        return rejected
+    return _custom_change(name, clear_key=clear_key)
+
+
+@app.post("/local/provider-settings/{name}/fetch-models")
+async def discover_provider_models(name: str, request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    cfg = compat.load_providers().get(name) if compat else None
+    if not cfg or not cfg.get("base_url"):
+        return _err("通道不存在或没有上游地址。", 404)
+    if cfg.get("image_generation") or _vertex_provider_disabled(name, cfg):
+        return _err("该通道不支持模型发现。", 400, "invalid_request_error")
+    server = request.scope.get("server")
+    try:
+        with anyio.fail_after(6):
+            models = await anyio.to_thread.run_sync(
+                compat.fetch_models,
+                {**cfg, "_listener_port": server[1] if server else None},
+                abandon_on_cancel=True,
+            )
+    except TimeoutError:
+        return _err("拉取模型超时。", 504, "upstream_error")
+    except (ValueError, OSError, httpx.HTTPError, httpx.InvalidURL, RecursionError):
+        return _err(
+            "无法读取上游模型列表，请检查地址、上游 Key 与 /models 支持。",
+            502,
+            "upstream_error",
+        )
+    return JSONResponse({"models": models}, headers={"Cache-Control": "no-store"})
+
+
+def _can_clear_gateway_key(request: Request) -> bool:
+    server = request.scope.get("server")
+    # Wildcard listeners are not distinguishable from their accepted socket's
+    # local address in ASGI. External Uvicorn launches are conservatively read-only for clear.
+    return (
+        __name__ == "__main__"
+        and HOST.lower() in {"127.0.0.1", "::1", "localhost"}
+        and bool(server and server[0] in {"127.0.0.1", "::1", "localhost"})
+        and "*" not in {item.strip() for item in _CORS_ORIGINS.split(",")}
+    )
+
+
+def _gateway_settings_summary(request):
+    return {
+        "default_model": GATEWAY_SETTINGS.default_model,
+        "proxy_key_configured": bool(GATEWAY_SETTINGS.key),
+        "auth_required": bool(GATEWAY_SETTINGS.key),
+        "can_clear_proxy_key": _can_clear_gateway_key(request),
+        "configuration_precedence": "dotenv_over_process_environment",
+    }
+
+
+@app.get("/local/gateway-settings")
+def read_gateway_settings(request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    with GATEWAY_SETTINGS.lock:
+        return JSONResponse(
+            _gateway_settings_summary(request), headers={"Cache-Control": "no-store"}
+        )
+
+
+def _configured_chat_model(model: str) -> bool:
+    canonical = normalize_model(model)
+    entries = list_models()["data"]
+    routed = compat.resolve(canonical) if compat else None
+    if routed:
+        name, upstream, cfg = routed
+        return (
+            not cfg.get("image_generation")
+            and _provider_availability(name, cfg)["configured"]
+            and any(item["id"] == f"{name}/{upstream}" for item in entries)
+        )
+    return any(item["id"] == canonical for item in entries)
+
+
+class _RequestTooLarge(ValueError):
+    pass
+
+
+async def _local_json(request: Request, limit: int = 8192):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            raise _RequestTooLarge
+        raw.extend(chunk)
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError
+    return payload
+
+
+def _update_gateway_setting(request: Request, name: str, value: str):
+    with GATEWAY_SETTINGS.lock:
+        if rejected := _local_management_access(request):
+            return rejected
+        if (
+            name == "PROXY_API_KEY"
+            and not value
+            and not _can_clear_gateway_key(request)
+        ):
+            return _err(
+                "当前监听方式或跨域设置要求保留网关 Key。", 409, "invalid_request_error"
+            )
+        if name == "DEFAULT_MODEL" and not _configured_chat_model(value):
+            return _err("请选择已配置且启用的聊天模型。", 400, "invalid_request_error")
+        try:
+            write_gateway_setting(app_paths.env_file(), name, value)
+        except (OSError, ValueError):
+            return _err("无法保存网关配置，请检查本地数据目录权限。", 503)
+        if name == "PROXY_API_KEY":
+            GATEWAY_SETTINGS.key = value
+        else:
+            GATEWAY_SETTINGS.default_model = value
+        return JSONResponse(
+            _gateway_settings_summary(request), headers={"Cache-Control": "no-store"}
+        )
+
+
+@app.put("/local/gateway-settings/default-model")
+async def update_default_model(request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    try:
+        payload = await _local_json(request)
+        value = payload.get("default_model")
+        if (
+            set(payload) != {"default_model"}
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,199}", value)
+        ):
+            raise ValueError
+    except (ValueError, RecursionError, ClientDisconnect):
+        return _err("默认模型格式无效。", 400, "invalid_request_error")
+    return await run_in_threadpool(
+        _update_gateway_setting, request, "DEFAULT_MODEL", value
+    )
+
+
+@app.put("/local/gateway-settings/proxy-key")
+async def rotate_gateway_key(request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    try:
+        payload = await _local_json(request)
+        value = payload.get("api_key")
+        if (
+            set(payload) != {"api_key"}
+            or not isinstance(value, str)
+            or not re.fullmatch(r"[!-~]{1,4096}", value)
+        ):
+            raise ValueError
+    except (ValueError, RecursionError, ClientDisconnect):
+        return _err(
+            "网关 Key 仅接受不含空格的 ASCII 可打印字符。", 400, "invalid_request_error"
+        )
+    return await run_in_threadpool(
+        _update_gateway_setting, request, "PROXY_API_KEY", value
+    )
+
+
+@app.delete("/local/gateway-settings/proxy-key")
+def clear_gateway_key(request: Request):
+    return _update_gateway_setting(request, "PROXY_API_KEY", "")
 
 
 def _change_provider_key(name: str, value: str | None):
@@ -3137,6 +3447,10 @@ def _change_provider_key(name: str, value: str | None):
         return _err("通道不存在", 404)
     if _vertex_provider_disabled(name, cfg):
         return _vertex_disabled_error()
+    if cfg.get("custom") is True:
+        return _err(
+            "请在编辑通道时指定上游地址与新的密钥设置。", 409, "invalid_request_error"
+        )
     variable = editable_key_name(cfg.get("api_key_env"))
     if variable is None:
         return _err(
@@ -3151,7 +3465,7 @@ def _change_provider_key(name: str, value: str | None):
 
 @app.put("/local/provider-settings/{name}/key")
 async def put_provider_key(name: str, request: Request):
-    if (rejection := _provider_key_access(request)) is not None:
+    if (rejection := _local_management_access(request)) is not None:
         return rejection
     raw = bytearray()
     try:
@@ -3181,7 +3495,7 @@ async def put_provider_key(name: str, request: Request):
 
 @app.delete("/local/provider-settings/{name}/key")
 def delete_provider_key(name: str, request: Request):
-    if (rejection := _provider_key_access(request)) is not None:
+    if (rejection := _local_management_access(request)) is not None:
         return rejection
     return _change_provider_key(name, None)
 
@@ -3195,8 +3509,8 @@ def budget_settings(request: Request):
 
 @app.put("/local/budget-settings")
 def set_budget_settings(req: BudgetSettings, request: Request):
-    if not _can_manage_providers(request):
-        return _err("限额配置仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     try:
         USAGE.save_budget(req)
     except OSError:
@@ -3215,8 +3529,8 @@ def get_model_prices(request: Request):
 
 @app.put("/local/model-prices")
 def set_model_price(req: ModelPriceSettings, request: Request):
-    if not _can_manage_providers(request):
-        return _err("价格配置仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     if req.model.endswith(":free"):
         return _err("免费模型固定按零费用记账", 400, "invalid_request_error")
     try:
@@ -3286,8 +3600,8 @@ def local_colab_watchdog(request: Request):
 
 @app.post("/local/colab-watchdog/extend")
 async def local_colab_watchdog_extend(request: Request):
-    if not _can_manage_providers(request):
-        return _watchdog_error("看门狗续期仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
 
     try:
         raw = bytearray()
@@ -3311,8 +3625,8 @@ async def local_colab_watchdog_extend(request: Request):
 
 @app.post("/local/colab-start")
 def local_colab_start(request: Request):
-    if not _can_manage_providers(request):
-        return _err("启动运行时仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     status, state = COLAB_RUNTIME.start()
     code = {
         "accepted": 202,
@@ -3358,8 +3672,8 @@ def local_colab_usage(request: Request):
 
 @app.post("/local/colab-stop")
 def local_colab_stop(request: Request):
-    if not _can_manage_providers(request):
-        return _err("释放运行时仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     status = COLAB_RUNTIME.stop()
     if status == "stopped":
         return {"status": status}
@@ -3384,8 +3698,8 @@ def local_studio_share_status(request: Request):
 
 @app.post("/local/studio-share/start")
 async def local_studio_share_start(request: Request):
-    if not _can_manage_providers(request):
-        return _err("开启临时分享仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     max_images = 20
     try:
         body = await request.json()
@@ -3395,7 +3709,7 @@ async def local_studio_share_start(request: Request):
         pass
     upstream_port = request.url.port or 4000
     status, state = await run_in_threadpool(
-        STUDIO_SHARE.start, upstream_port, max_images, PROXY_API_KEY
+        STUDIO_SHARE.start, upstream_port, max_images, GATEWAY_SETTINGS.current_key()
     )
     code = {"running": 200, "unavailable": 503, "failed": 502, "stopped": 409}.get(
         status, 500
@@ -3405,8 +3719,8 @@ async def local_studio_share_start(request: Request):
 
 @app.post("/local/studio-share/stop")
 async def local_studio_share_stop(request: Request):
-    if not _can_manage_providers(request):
-        return _err("关闭临时分享仅限本机同源访问", 403)
+    if rejected := _local_management_access(request):
+        return rejected
     state = await run_in_threadpool(STUDIO_SHARE.stop)
     return JSONResponse(state, headers={"Cache-Control": "no-store"})
 
@@ -3487,8 +3801,38 @@ async def tool_recovery_advice(request: Request):
     return advise(advice_request)
 
 
+@app.post("/v1/messages")
+async def anthropic_messages(request: Request):
+    try:
+        raw = await _local_json(request, 4 * 1024 * 1024)
+        body = anthropic_inbound.chat_payload(raw)
+    except _RequestTooLarge:
+        return anthropic_error(413, "Messages 请求超过 4 MiB。")
+    except (ValueError, RecursionError, ClientDisconnect) as exc:
+        # Only emit our fixed compatibility hints, never an exception string
+        # generated by a parser or a validator handling user content.
+        hint = exc.args[0] if type(exc) is ValueError and exc.args else None
+        if hint not in (
+            "当前协议转译不支持 Anthropic 签名思考，请关闭 thinking。",
+            "当前协议仅支持由客户端执行的自定义工具。",
+        ):
+            hint = "Messages 请求格式无效或包含不支持的功能。"
+        return anthropic_error(400, hint)
+    requested = body["model"]
+    target = GATEWAY_SETTINGS.default_model if requested == "default" else requested
+    if not _configured_chat_model(target):
+        return anthropic_error(404, "找不到已配置且启用的聊天模型。")
+    body["model"] = target
+    response = await _chat_completions(ChatRequest(**body), request, anthropic=True)
+    return anthropic_inbound.adapt_response(response, requested)
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(req: ChatRequest, request: Request):
+    return await _chat_completions(req, request)
+
+
+async def _chat_completions(req: ChatRequest, request: Request, *, anthropic=False):
     body = req.model_dump()
     model = normalize_model(body.get("model"))
     stream = bool(body.get("stream"))
@@ -3510,6 +3854,12 @@ async def chat_completions(req: ChatRequest, request: Request):
     routed = (
         compat.resolve(model) if compat and not (is_claude or is_aistudio) else None
     )
+    if routed and routed[2].get("custom") is True:
+        server = request.scope.get("server")
+        routed = (
+            *routed[:2],
+            {**routed[2], "_listener_port": server[1] if server else None},
+        )
     if (
         not _flag("VERTEX_ENABLED", False)
         and not is_aistudio
@@ -3553,6 +3903,8 @@ async def chat_completions(req: ChatRequest, request: Request):
     # 出站脱敏：在转换成 Gemini 结构之前，先把密钥/口令/隐私换成占位符
     san = _make_sanitizer()
     san.scrub_messages(body.get("messages") or [])
+    if anthropic:
+        anthropic_inbound.scrub_tools(body.get("tools") or [], san)
     if san.total:
         log.info("脱敏 %d 处 %s", san.total, san.counts)
     if _flag("SANITIZE_DEBUG") and san.total:
@@ -3644,6 +3996,7 @@ async def chat_completions(req: ChatRequest, request: Request):
                 routed,
                 stream,
                 observation,
+                anthropic=anthropic,
                 trace_pi_writes=request.headers.get("x-pi-workspace-write") == "1"
                 and request.client is not None
                 and request.client.host in {"127.0.0.1", "::1"},
@@ -4077,7 +4430,7 @@ if __name__ == "__main__":
     import uvicorn
 
     try:
-        validate_bind(HOST, PROXY_API_KEY)
+        validate_bind(HOST, GATEWAY_SETTINGS.current_key())
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 

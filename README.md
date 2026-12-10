@@ -40,7 +40,7 @@ Invoke-RestMethod http://127.0.0.1:4000/healthz
 
 - **API Base URL** 使用 `http://127.0.0.1:4000/v1`。
 - **模型 ID** 从 `GET /v1/models` 获取，优先填写完整通道名，如 `deepseek/deepseek-flash`、`aistudio/gemini-3.8-flash` 或 `ollama/qwen2.5:7b`。
-- **API Key** 使用 `.env` 中的 `PROXY_API_KEY`。上游密钥由代理管理。设置网关 Key 后，模型列表和推理接口同样要求 Bearer 鉴权。
+- **API Key** 使用 `.env` 中的 `PROXY_API_KEY`。上游密钥由代理管理。设置网关 Key 后，模型列表和推理接口要求鉴权。Anthropic Messages 也接受 `x-api-key`。
 - **会话 ID** 可随请求发送 `X-Session-ID`。同一会话使用同一个值，不同会话使用不同的值。
 
 `test_proxy.bat` 默认只检查 `/healthz` 和 `/v1/models`，并读取本机配置中的网关 Key。显式运行 `test_proxy.bat --live` 会额外测试一次普通推理和一次流式推理。控制台的「连通性测试」也会调用真实模型，可能消耗额度。
@@ -102,3 +102,7 @@ Prism 优先复用已运行的本机网关，其次使用显式设置或保存�
 ## macOS 原生桌面端
 
 1.1.0 发布流水线为 Apple Silicon 生成独立 `.dmg` 和 `.app.zip`，应用内置 Python、网关和控制台，用户无需预装开发工具。在 GitHub Releases 下载对应产物及 `SHA256SUMS.txt`。带 `_unnotarized` 的社区包需按系统的首次打开流程处理。Intel Mac 提供独立运行时锁和原生源码构建路径，发布流水线目前只构建 Apple Silicon。构建、校验与真机验收见 [macOS 桌面端](OPERATIONS.md#macos-桌面端)。
+
+## 自定义通道与客户端接入
+
+控制台「模型与服务 → 平台与通道」可管理自定义 OpenAI 兼容通道、拉取上游模型、设置默认模型和轮换网关 Key。客户端接入区提供可复制配置与本机端点自检。Anthropic Messages 入站支持文本与客户端工具，具体边界见 [API 文档](API.md#anthropic-messages-入站)。

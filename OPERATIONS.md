@@ -6,7 +6,7 @@
 
 | 配置位置 | 内容及生效方式 |
 | --- | --- |
-| `.env` | 监听地址、默认模型、网关 Key、上游 Key、Vertex 开关与工作区默认目录。修改启动配置后重启代理。 |
+| `.env` | 监听地址、默认模型、网关 Key、上游 Key、Vertex 开关与工作区默认目录。监听等启动配置修改后重启。网关 Key 与默认聊天模型可从控制台即时更新。 |
 | [providers.json](providers.json) | 上游地址、密钥变量名、模型发现及兼容通道的图像能力。兼容通道配置支持热加载。 |
 | [prices.json](prices.json) | 每百万 Token 的输入、输出、缓存读取估价。支持热读取。 |
 | `data/provider-switches.json` | 控制台保存的兼容通道开关。 |
@@ -216,3 +216,11 @@ xattr -dr com.apple.quarantine /Applications/Prism.app
 3. 验证引导页重试、目录选择和 Finder 打开日志，并从控制台复验这些引导命令不可调用。
 4. 验证窗口交通灯、浅色、深色、强对比度、⌘C/V/X/A/Z、⌘W、⌘Q、Dock 恢复和模板托盘。确认退出后托管网关及同组子进程均结束。
 5. 对公证包分别核验应用和 DMG 的 `xcrun stapler validate`，并检查安装后的 Gatekeeper 首次打开行为。
+
+## 配置自定义通道和客户端
+
+在「模型与服务 → 平台与通道」添加自定义通道。通道标识用作模型 ID 前缀，填入上游 API 根地址，例如 `https://example.com/v1`。公网用 HTTPS，本机回环可用 HTTP。模型发现与自定义通道转发会校验连接地址，直接连接且禁止跟随重定向。「拉取上游模型」仅执行上游模型列表读取，选中的模型保存后才进入 Prism 模型目录。
+
+服务端网关 Key 与默认模型写入数据目录的 `.env`，并即时生效。对于这两项，`.env` 覆盖同名宿主环境变量。通过控制台清除 Key 需要确认由 Prism 直接启动并仅监听回环，且 CORS 未配置通配符。轮换后其他标签页和客户端需更新凭据。
+
+接入中心只生成带占位符的配置。OpenAI Chat Completions 客户端填带 `/v1` 的 Base URL，要求完整 URL 的 WorkBuddy 配置填 `/v1/chat/completions`，Anthropic SDK 与 Claude Code 网关配置填网关根地址。端点自检仅访问本机 `/healthz` 与 `/v1/models`。 [腾讯云 WorkBuddy 配置](https://cloud.tencent.cn/document/product/1831/137451) [Claude Code 网关文档](https://code.claude.com/docs/en/llm-gateway-protocol)

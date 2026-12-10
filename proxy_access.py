@@ -3,7 +3,7 @@
 from collections import OrderedDict
 from hmac import compare_digest
 import logging
-from threading import Lock
+from threading import Lock, RLock
 from time import monotonic
 from urllib.parse import urlsplit
 import re
@@ -115,12 +115,64 @@ class ObservedCORSMiddleware(CORSMiddleware):
         await super().__call__(scope, receive, send)
 
 
+class GatewaySettings:
+    def __init__(self, key: str, default_model: str = ""):
+        self.key = key
+        self.default_model = default_model
+        self.lock = RLock()
+
+    def current_key(self):
+        with self.lock:
+            return self.key
+
+
+def authorized(headers, key: str, *, messages: bool = False) -> bool:
+    bearer = headers.getlist("authorization")
+    api_key = headers.getlist("x-api-key") if messages else []
+    if len(bearer) > 1 or len(api_key) > 1:
+        return False
+    scheme, _, token = bearer[0].partition(" ") if bearer else ("", "", "")
+    if bearer and scheme.lower() != "bearer":
+        return not key and not api_key
+    if (
+        bearer
+        and api_key
+        and not compare_digest(token.encode("latin-1"), api_key[0].encode("latin-1"))
+    ):
+        return False
+    supplied = token if bearer else (api_key[0] if api_key else "")
+    return not key or compare_digest(supplied.encode("latin-1"), key.encode("utf-8"))
+
+
+def anthropic_error(status: int, message: str, headers=None):
+    kind = {
+        401: "authentication_error",
+        403: "permission_error",
+        404: "not_found_error",
+        413: "request_too_large",
+        429: "rate_limit_error",
+        503: "overloaded_error",
+    }.get(status, "invalid_request_error" if status < 500 else "api_error")
+    return JSONResponse(
+        status_code=status,
+        content={"type": "error", "error": {"type": kind, "message": message}},
+        headers=headers,
+    )
+
+
 class ProxyAccessMiddleware:
     def __init__(
-        self, app, *, key: str, origins: list[str], rejected_origins: RejectedOriginLog
+        self,
+        app,
+        *,
+        key: str | GatewaySettings,
+        origins: list[str],
+        rejected_origins: RejectedOriginLog,
     ):
         self.app = app
-        self.key = key.encode("utf-8")
+        self.settings = (
+            key if isinstance(key, GatewaySettings) else GatewaySettings(key)
+        )
         self.origins = frozenset(origins)
         self.rejected_origins = rejected_origins
 
@@ -137,7 +189,10 @@ class ProxyAccessMiddleware:
         origin = headers.get("origin")
         host = headers.get("host", "")
         peer = scope.get("client")
-        if not self.key and (
+        key = self.settings.current_key()
+        messages = get_route_path(scope) in {"/v1/messages", "/v1/messages/"}
+        error = anthropic_error if messages else self.error
+        if not key and (
             not peer
             or peer[0] not in LOOPBACK_PEERS
             or (
@@ -147,7 +202,7 @@ class ProxyAccessMiddleware:
                 )
             )
         ):
-            return self.error(
+            return error(
                 403, "模型接口仅允许本机地址，远程访问需要配置 PROXY_API_KEY。"
             )
         if origin is not None:
@@ -160,13 +215,13 @@ class ProxyAccessMiddleware:
                 self.rejected_origins.warn(
                     origin, preflight=_is_preflight(scope, headers)
                 )
-                return self.error(403, "浏览器来源未获允许，请检查 CORS_ORIGINS。")
-        if self.key:
-            scheme, _, token = headers.get("authorization", "").partition(" ")
-            if scheme.lower() != "bearer" or not compare_digest(
-                token.encode("latin-1"), self.key
-            ):
-                return self.error(401, "需要有效的 Bearer 凭据。")
+                return error(403, "浏览器来源未获允许，请检查 CORS_ORIGINS。")
+        if (key or messages) and not authorized(headers, key, messages=messages):
+            if messages:
+                return error(
+                    401, "需要有效且一致的网关凭据。", {"WWW-Authenticate": "Bearer"}
+                )
+            return error(401, "需要有效的 Bearer 凭据。")
         return None
 
     @staticmethod

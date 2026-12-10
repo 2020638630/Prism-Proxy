@@ -2,12 +2,17 @@ import * as Switch from '@radix-ui/react-switch'
 import * as Tabs from '@radix-ui/react-tabs'
 import { Activity, Box, Check, ChevronRight, Cloud, Copy, ImageIcon, MessageSquare, Plus, RefreshCw, Search } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
-import { APIError, api, compact, dollars, message, number, put, updateProviderKey, type ProviderKeyState } from './api'
+import { APIError, api, compact, dollars, localSettings, message, number, put, updateProviderKey, type ProviderKeyState } from './api'
 import { googleServices, nativeCatalog, providerLabel, type Inventory, type Provider } from './model-catalog'
-import { GatewayKey, GatewayKeyLink, ModelConnectionTest, useGatewayKey } from './model-controls'
+import { GatewayKeyLink, ModelConnectionTest, useGatewayKey } from './model-controls'
 import { Badge, GlassSelect, Notice, PageHeader, SectionHeader, Sheet } from './ui'
 
+import { ClientConnections, CustomChannelEditor, GatewaySettingsForm } from './gateway-settings'
+
 interface FailoverProvider extends Provider, ProviderKeyState {
+  custom?: boolean
+  display_name?: string
+  base_url?: string
   backup_key_count?: number
   fallback_models?: string[]
 }
@@ -126,6 +131,11 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
   setProviders: (update: (current: Provider[]) => Provider[]) => void; reload: () => Promise<void>;
   onNavigate: (path: string) => void
 }) {
+  const [gatewayKey] = useGatewayKey()
+  const [customEditor, setCustomEditor] = useState<FailoverProvider | 'new'>()
+  const [discovering, setDiscovering] = useState(false)
+  const [discovered, setDiscovered] = useState<string[]>()
+  const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [search, setSearch] = useState('')
   const [filter, setFilter] = useState('all')
   const [editor, setEditor] = useState<FailoverProvider>()
@@ -140,7 +150,7 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
   const matches = (...values: string[]) => values.some(value => value.toLowerCase().includes(query))
   const visible = providers.filter(provider => {
     const label = providerLabel(provider.name)
-    const values = [provider.name, label.title, label.source, ...provider.models]
+    const values = [provider.name, provider.display_name || '', label.title, label.source, ...provider.models]
     if (googleServices.includes(provider.name)) values.push('Google 谷歌')
     return (filter === 'all' || filter === stateOf(provider)) && matches(...values)
   })
@@ -156,11 +166,12 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
   function startEditing(provider: FailoverProvider) {
     setEditor(provider)
     setList(provider.upstream_models.join('\n'))
+    setDiscovered(undefined)
     setEditError('')
   }
 
   function keyButton(provider: FailoverProvider) {
-    return provider.api_key_env && <button type="button" className="btn-ghost-glass"
+    return !provider.custom && provider.api_key_env && <button type="button" className="btn-ghost-glass"
       onClick={() => setKeyProvider(provider.name)}>{provider.key_configured ? '管理密钥' : '配置密钥'}</button>
   }
 
@@ -174,7 +185,7 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
     setSaving(provider.name)
     setError('')
     try {
-      await put(providerPath(provider.name), { enabled })
+      await localSettings(providerPath(provider.name), gatewayKey, 'PUT', { enabled })
       setProviders(current => current.map(item => item.name === provider.name ? { ...item, enabled } : item))
     } catch (error) {
       setError(message(error))
@@ -198,7 +209,7 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
     }
     setSaving(provider.name)
     try {
-      await put(providerPath(provider.name) + '/models', { models })
+      await localSettings(providerPath(provider.name) + '/models', gatewayKey, 'PUT', { models })
       setProviders(current => current.map(item => item.name === provider.name
         ? { ...item, models: models.map(name => provider.name + '/' + name), upstream_models: models } : item))
       setEditor(undefined)
@@ -210,9 +221,22 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
     }
   }
 
+  async function discover(provider: Provider) {
+    setDiscovering(true)
+    setEditError('')
+    setDiscovered(undefined)
+    try {
+      const result = await localSettings<{ models: string[] }>(providerPath(provider.name) + '/fetch-models', gatewayKey, 'POST')
+      setDiscovered(result.models)
+      setSelectedModels([])
+    } catch (error) { setEditError(message(error)) }
+    finally { setDiscovering(false) }
+  }
+
   return <>
     <div className="toolbar">
       <SearchInput value={search} onChange={setSearch} label="搜索通道或模型" />
+      <button type="button" className="btn-soft-glass" onClick={() => setCustomEditor('new')}><Plus size={14} />添加自定义通道</button>
       <GlassSelect ariaLabel="通道状态" value={filter} onChange={setFilter}
         options={Object.entries(states).map(([value, label]) => ({ value, label }))} compact />
     </div>
@@ -236,12 +260,13 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
           <div className="channel-head">
             <span className="tile-icon"><Icon size={17} /></span>{providerSwitch(provider)}
           </div>
-          <h3 className="channel-title">{label.title}</h3>
-          <p className="micro">{label.source}</p>
+          <h3 className="channel-title">{provider.display_name || label.title}</h3>
+          <p className="micro">{provider.custom ? provider.base_url || '上游地址无效' : label.source}</p>
           <div className="actions"><Badge>{provider.kind === 'image' ? '生图' : '聊天'}</Badge><ProviderState provider={provider} /></div>
           <div className="channel-foot">
             <span className="tabular">{quantityForCount(provider.models.length)} 个模型</span>
             <div className="actions">{keyButton(provider)}
+              {provider.custom && <button className="btn-ghost-glass" type="button" onClick={() => setCustomEditor(provider)}>编辑通道</button>}
               <button className="btn-ghost-glass" type="button" onClick={() => startEditing(provider)}>管理模型<ChevronRight size={15} /></button>
             </div>
           </div>
@@ -249,11 +274,13 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
       })}
     </div> : <div className="panel empty">没有匹配的平台或通道</div>}
 
+    {customEditor && <CustomChannelEditor provider={customEditor === 'new' ? undefined : customEditor}
+      gatewayKey={gatewayKey} reload={reload} close={() => setCustomEditor(undefined)} />}
     {editingKey?.api_key_env ? <ProviderKeyEditor key={editingKey.name} provider={editingKey} reload={reload}
       close={() => setKeyProvider(undefined)} onNavigate={onNavigate} /> :
     (editor || googleOpen) && <Sheet title={editor ? '管理模型 · ' + providerLabel(editor.name).title : 'Google 平台配置'}
       description={editor ? '填写上游模型 ID，每行一个。保存后更新模型发现和路由。' : '各服务单独管理。'}
-      onClose={() => { if (!saving) { setEditor(undefined); setGoogleOpen(false) } }}>
+      onClose={() => { if (!saving && !discovering) { setEditor(undefined); setGoogleOpen(false) } }}>
       {editor ? <form className="editor-form" onSubmit={event => { event.preventDefault(); void saveModels(editor) }}>
         {editor.name === 'relay' && <p className="micro">通道路由前缀为 <code>relay/</code>。请在代理配置中填写上游地址。</p>}
         {typeof editor.backup_key_count === 'number' && <section className="fallback-config" aria-label="自动切换配置">
@@ -264,8 +291,20 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
           </ol> : <p className="micro">未配置备用模型</p>}
         </section>}
         <label className="field">上游模型列表<textarea rows={10} value={list} onChange={event => setList(event.target.value)} /></label>
+        {editor.kind === 'chat' && <button type="button" className="btn-soft-glass" disabled={discovering || Boolean(saving)}
+          onClick={() => void discover(editor)}>{discovering ? '拉取中…' : '拉取上游模型'}</button>}
+        {discovered && <fieldset className="m9-discovered"><legend>选择要合并的模型</legend>
+          {discovered.length ? discovered.map(model => <label key={model}>
+            <input type="checkbox" checked={selectedModels.includes(model)}
+              onChange={event => setSelectedModels(event.target.checked ? [...selectedModels, model] : selectedModels.filter(value => value !== model))} />{model}
+          </label>) : <p>上游未返回可用的模型 ID。</p>}
+          <button type="button" className="btn-soft-glass" disabled={!selectedModels.length} onClick={() => {
+            setList([...new Set([...list.split(/\r?\n/).map(value => value.trim()).filter(Boolean), ...selectedModels])].join('\n'))
+            setDiscovered(undefined)
+          }}>合并所选</button>
+        </fieldset>}
         {editError && <Notice>{editError}</Notice>}
-        <div className="actions"><button className="btn-liquid-primary btn-sm" disabled={Boolean(saving)}>{saving ? '保存中…' : '保存模型列表'}</button>
+        <div className="actions"><button className="btn-liquid-primary btn-sm" disabled={Boolean(saving) || discovering}>{saving ? '保存中…' : '保存模型列表'}</button>
           <button type="button" className="btn-soft-glass" disabled={Boolean(saving)} onClick={() => setEditor(undefined)}>{googleOpen ? '返回 Google 配置' : '取消'}</button></div>
       </form> : <div className="google-settings-stack">
         {error && <Notice>{error}</Notice>}
@@ -503,6 +542,13 @@ function BudgetTab() {
   return budget ? <BudgetForm initial={budget} /> : <div className="panel empty">正在读取限额…</div>
 }
 
+function inventoryChatModels(inventory?: Inventory) {
+  return [...new Set([
+    ...(inventory?.providers.filter(provider => provider.enabled && provider.configured && provider.kind === 'chat').flatMap(provider => provider.models) || []),
+    ...(inventory?.native_models || []),
+  ])]
+}
+
 export function Settings({ search, onNavigate }: { search: string; onNavigate: (path: string) => void }) {
   const tab = activeTab(search)
   const [inventory, setInventory] = useState<Inventory>()
@@ -559,13 +605,9 @@ export function Settings({ search, onNavigate }: { search: string; onNavigate: (
         </Tabs.List>
         <Tabs.Content value="channels" className="tab-pane-body">
           <EndpointStrip />
-          <details className="surface gateway-key-settings" key={String(openGatewayKey)} open={openGatewayKey || undefined}>
-            <summary>网关鉴权 Key</summary>
-            <div className="field">
-              <GatewayKey value={gatewayKey} onChange={setGatewayKey} />
-              <p className="micro">仅用于当前标签页的本地网关鉴权，对话、生图、连通性测试及上游密钥管理共用。上游平台 Key 在对应通道单独配置。</p>
-            </div>
-          </details>
+          <GatewaySettingsForm key={String(openGatewayKey)} open={openGatewayKey} gatewayKey={gatewayKey}
+            setGatewayKey={setGatewayKey} models={inventoryChatModels(inventory)} />
+          <ClientConnections models={inventoryChatModels(inventory)} gatewayKey={gatewayKey} />
           {inventoryError && <Notice>{inventoryError}</Notice>}
           {inventory ? <Channels providers={inventory.providers} nativeModels={inventory.native_models} reload={loadInventory} onNavigate={onNavigate}
             setProviders={update => setInventory(current => current && { ...current, providers: update(current.providers) })} /> :
