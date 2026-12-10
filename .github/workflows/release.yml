@@ -62,7 +62,8 @@ jobs:
             Write-Host "$($file.Name): $($file.Length) bytes, SHA-256 $hash"
             "$hash  $($file.Name)"
           }
-          $sums | Set-Content -Encoding ascii (Join-Path $artifacts 'SHA256SUMS.txt')
+          $manifestPath = Join-Path $artifacts 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($manifestPath, ((@($sums) -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@v4
         with:
           name: prism-windows-x64
@@ -201,10 +202,44 @@ jobs:
           path: ${{ runner.temp }}/prism-macos-arm64/
           if-no-files-found: error
 
-  publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+  verify-manifests:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: prism-windows-x64
+          path: artifacts/windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: prism-macos-arm64
+          path: artifacts/macos
+      - name: Verify and merge platform checksums
+        shell: bash
+        working-directory: artifacts
+        run: |
+          ! grep -q $'\r' windows/SHA256SUMS.txt
+          ! grep -q $'\r' macos/SHA256SUMS.txt
+          (cd windows && sha256sum --check SHA256SUMS.txt)
+          (cd macos && sha256sum --check SHA256SUMS.txt)
+          mkdir -p staged
+          cp windows/*.exe macos/*.app.zip macos/*.dmg staged/
+          cat windows/SHA256SUMS.txt macos/SHA256SUMS.txt > staged/SHA256SUMS.txt
+          ! grep -q $'\r' staged/SHA256SUMS.txt
+          test "$(wc -l < staged/SHA256SUMS.txt)" -eq 4
+          (cd staged && sha256sum --check SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prism-checksums
+          path: artifacts/staged/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [verify-manifests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -216,14 +251,20 @@ jobs:
         with:
           name: prism-macos-arm64
           path: artifacts/macos
-      - name: Verify checksums and publish both platforms
+      - uses: actions/download-artifact@v4
+        with:
+          name: prism-checksums
+          path: artifacts/checksums
+      - name: Verify merged checksums and publish both platforms
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         working-directory: artifacts
         run: |
-          (cd windows && sha256sum --check SHA256SUMS.txt)
-          (cd macos && sha256sum --check SHA256SUMS.txt)
-          cat windows/SHA256SUMS.txt macos/SHA256SUMS.txt > SHA256SUMS.txt
+          mkdir -p staged
+          cp windows/*.exe macos/*.app.zip macos/*.dmg checksums/SHA256SUMS.txt staged/
+          ! grep -q $'\r' staged/SHA256SUMS.txt
+          test "$(wc -l < staged/SHA256SUMS.txt)" -eq 4
+          (cd staged && sha256sum --check SHA256SUMS.txt)
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes windows/*.exe macos/*.app.zip macos/*.dmg SHA256SUMS.txt
+            --verify-tag --generate-notes staged/*.exe staged/*.app.zip staged/*.dmg staged/SHA256SUMS.txt

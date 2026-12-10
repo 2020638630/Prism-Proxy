@@ -137,7 +137,7 @@ npx.cmd --yes --package @tauri-apps/cli@2.13.0 -- tauri build --ci -- --locked
 
 如果本机正在运行网关，可用 `npm.cmd --prefix frontend run build -- --outDir "$env:TEMP/prism-m7-web" --emptyOutDir` 构建到临时目录，再用 `python -I -B tools/bundle_runtime.py --web-dist "$env:TEMP/prism-m7-web"` 组装。打包脚本验证锁定的 CPython 归档和依赖轮子的 SHA-256，并用独立解释器执行导入和随机回环端口启动探测。组装结果和清单位于被 Git 忽略的 `src-tauri/runtime-bundle/`。
 
-发布流水线仅在 `v*` 标签推送或手动触发时构建。手动触发上传 Actions 工件，版本匹配的标签构建通过后发布安装程序、桌面 EXE 和 `SHA256SUMS.txt`。普通 `cargo check --locked` 与 `cargo test --locked` 可在尚未组装资源的开发目录执行。
+发布流水线仅在 `v*` 标签推送或手动触发时构建。手动触发同样执行双平台清单校验与合并（统一 LF 换行）并上传 Actions 工件；版本匹配的标签构建与清单校验全部通过后发布安装程序、桌面 EXE、macOS 产物和合并后的 `SHA256SUMS.txt`。普通 `cargo check --locked` 与 `cargo test --locked` 可在尚未组装资源的开发目录执行。
 
 验证 Windows Job 的优雅退出和子进程回收，可从项目虚拟环境运行合成网关用例。该用例不占用服务端口。
 
@@ -153,10 +153,11 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored managed_py
 ```powershell
 $release = Resolve-Path 'src-tauri/target/release'
 $entries = 'bundle/nsis/Prism_1.1.0_x64-setup.exe', 'prism-desktop.exe'
-$entries | ForEach-Object {
+$sums = $entries | ForEach-Object {
   $item = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release $_)
   '{0}  {1}' -f $item.Hash.ToLowerInvariant(), $_
-} | Set-Content -Encoding ascii (Join-Path $release 'SHA256SUMS.txt')
+}
+[System.IO.File]::WriteAllText((Join-Path $release 'SHA256SUMS.txt'), ((@($sums) -join "`n") + "`n"), [System.Text.Encoding]::ASCII)
 ```
 
 下载后用 `Get-FileHash -Algorithm SHA256 -LiteralPath <文件>` 核对对应行。安装后对安装目录中的 `prism-desktop.exe` 校验哈希，再核对引导页、托盘或控制台显示的 Git 短 SHA。本地工作区有变更时，构建短 SHA 带 `-dirty` 后缀。正式分发时，使用干净提交重新构建并随包保存校验文件。
@@ -192,7 +193,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 
 在 Intel Mac 上可将打包目标替换为 `x86_64-apple-darwin`，仍需使用该架构的原生开发环境。两种 CPython 归档和轮子均锁定 SHA-256。Intel 使用 PyPI 提供的 `cryptography 48.0.1` 通用轮子。当前 CI 发布 Apple Silicon 产物，Intel 原生启动需独立复验。 [CPython 发布页](https://github.com/astral-sh/python-build-standalone/releases/tag/20261026) [Intel 使用的 PyPI 轮子](https://pypi.org/project/cryptography/48.0.1/#files)
 
-生成可分发包以 `.github/workflows/release.yml` 的 macOS 步骤为准。它构建 Tauri `.app`，复制保留相对软链的内置运行时，复验应用资源，再签名并生成 DMG 与应用 ZIP。手动触发只上传 Actions 工件。版本匹配的标签需两个平台均通过才发布到同一个 Release。
+生成可分发包以 `.github/workflows/release.yml` 的 macOS 步骤为准。它构建 Tauri `.app`，复制保留相对软链的内置运行时，复验应用资源，再签名并生成 DMG 与应用 ZIP。手动触发也会校验并合并双平台 `SHA256SUMS.txt`（LF 换行）且只上传 Actions 工件；版本匹配的标签需两个平台与清单校验均通过才发布到同一个 Release。
 
 若需要公证，在仓库 Actions Secrets 配置 `APPLE_CERTIFICATE`（Base64 编码的 Developer ID Application P12）、`APPLE_CERTIFICATE_PASSWORD`、`APPLE_SIGNING_IDENTITY`（证书标识）、`APPLE_ID`、`APPLE_PASSWORD`（App 专用密码）和 `APPLE_TEAM_ID`。公证模式为运行时 Mach-O 文件和外层应用重新签名，再公证并验证应用与 DMG 的装订票据。凭据不全时，流水线生成带 `_unnotarized` 后缀的 ad-hoc 签名社区构建。 [Apple 公证文档](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution)
 
