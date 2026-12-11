@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { api, message } from './api'
 import { chatHeaders } from './model-controls'
-import { DiffBlock, diffCounts, fileDiff, GlassSelect, Notice, SegmentedTabs, Sheet } from './ui'
+import { Badge, DiffBlock, diffCounts, fileDiff, GlassSelect, Notice, SegmentedTabs, Sheet } from './ui'
 
 export type Workspace = { name: string; path: string; instructions_file?: string | null }
 export type WorkspacePermission = 'read_only' | 'ask' | 'auto_edit'
@@ -614,9 +614,12 @@ export function TurnChangeSummary({ changes = [], proposals = [], outcomes, acti
       return <li key={path}>
         <button type="button" className="btn-ghost-glass turn-change-path" title={path}
           onClick={() => onFile(path, file.changes.length > 0, proposal)}>{path}</button>
-        <DiffTotals diffs={diffs} deleted={file.proposals.reduce((lines, item) => lines + (item.removed_lines ?? 0), 0)} />
-        {file.proposals.some(item => item.operation === 'delete' && item.removed_lines === undefined) && <span className="micro">删除行数不可用</span>}
-        <span className="micro turn-change-status">{Array.from(statuses).join(' · ')}</span>
+        <div className="turn-change-counts">
+          <DiffTotals diffs={diffs} deleted={file.proposals.reduce((lines, item) => lines + (item.removed_lines ?? 0), 0)} />
+          {file.proposals.some(item => item.operation === 'delete' && item.removed_lines === undefined) && <span className="micro">删除行数不可用</span>}
+        </div>
+        <div className="turn-change-status">{Array.from(statuses, status => <Badge key={status}
+          tone={status === '待审批' ? 'warn' : status === '已应用' || status === '已移至回收站' ? 'good' : ''}>{status}</Badge>)}</div>
       </li>
     })}</ul>
   </section>
@@ -663,7 +666,7 @@ export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, activ
     }
   }
 
-  return <Sheet size="lg" className="is-diff" title={`本轮改动（${files.size} 个文件）`}
+  return <Sheet size="lg" className="is-diff is-checkpoint" title={`本轮改动（${files.size} 个文件）`}
     description="查看各次文件改动。发现文件在回合后被修改时，回滚会列出冲突。"
     onClose={() => { if (!busy) onClose() }}>
     <div className="checkpoint-files">
@@ -681,8 +684,9 @@ export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, activ
         </details>
       ))}
     </div>
-    {error && <Notice>{error}</Notice>}
-    <div className="checkpoint-actions">
+    <div className="checkpoint-footer">
+      {error && <Notice>{error}</Notice>}
+      <div className="checkpoint-actions">
       {confirm ? <>
         <span role="status">{confirm.path ? `确认恢复 ${confirm.path}？` : '确认回滚本轮剩余改动？'}</span>
         <button type="button" className="button danger-filled" disabled={active || busy}
@@ -691,6 +695,7 @@ export function CheckpointReview({ changes, turnId, sessionId, gatewayKey, activ
           onClick={() => setConfirm(undefined)}>取消</button>
       </> : <button type="button" className="btn-soft-glass" disabled={active || busy || !available}
         onClick={() => { setError(''); setConfirm({}) }}>一键回滚</button>}
+      </div>
     </div>
   </Sheet>
 }

@@ -12,7 +12,7 @@ import {
   normalizeWorkspacePath, removeWorkspaceFromStorage, saveWorkspaceToStorage, savedWorkspaces,
   type AutoEdit, type CheckpointChange, type EditProposal, type EditResult, type Workspace, type WorkspacePermission,
 } from './pi-workspace-controls'
-import { DiffBlock, fileDiff, GlassSelect, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
+import { DiffBlock, fileDiff, GlassSelect, hunkHeader, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
 
 type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string; elapsed_ms?: number }
 type Turn = { user: string; user_at?: number; turn_id?: string; changes?: CheckpointChange[]; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
@@ -321,7 +321,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   const [contextTokens, setContextTokens] = useState(0)
   const [sessionNotice, setSessionNotice] = useState('')
   const [savedSessionId, setSavedSessionId] = useState('')
-  const [drawer, setDrawer] = useState<{ title: string; content: string; source?: string; description?: string; kind?: 'diff' | 'html' | 'mermaid'; proposalId?: string }>()
+  const [drawer, setDrawer] = useState<{ title: string; content: string; source?: string; description?: string; kind?: 'diff' | 'output' | 'html' | 'mermaid'; proposalId?: string }>()
   const [drawerShowSource, setDrawerShowSource] = useState(false)
   const [checkpointId, setCheckpointId] = useState<string>()
   const [checkpointPath, setCheckpointPath] = useState<string>()
@@ -953,6 +953,11 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
     setDrawer({ title, content, description, proposalId, kind: 'diff' })
   }
 
+  function inspectToolOutput(title: string, content: string) {
+    setDrawerShowSource(false)
+    setDrawer({ title, content, kind: hunkHeader.test(content) ? 'diff' : 'output' })
+  }
+
   const disabled = Boolean(pendingTurn) || sessionBusy || loadingAttachments
   const emptyConversation = turns.length === 0 && !pendingTurn
   const selectedCheckpoint = turns.find(turn => turn.turn_id && turn.turn_id === checkpointId)
@@ -966,10 +971,10 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       <button type="button" className={'session-item' + (item.session_id === savedSessionId ? ' is-active' : '')}
         disabled={disabled} onClick={() => void selectSession(item.session_id)}>
         <span className="session-item-title">{item.pinned && <Pin size={12} aria-hidden="true" />}{item.title || item.model}</span>
+        {snippet && <span className="session-snippet" title={snippet}>{snippet}</span>}
         <span className="session-item-meta" title={item.model}>
           {[formatRelativeTime(item.updated_at ?? item.created_at), item.model.split('/').at(-1)].filter(Boolean).join(' · ')}
         </span>
-        {snippet && <span className="session-item-meta session-snippet" title={snippet}>{snippet}</span>}
       </button>
       <div className="session-row-actions">
         <button type="button" className="rail-icon-btn" title="重命名" aria-label={`重命名 ${item.title || item.model}`}
@@ -1176,7 +1181,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
                 </div>
 
                 <ThinkingPill thinking={turn.thinking} streaming={turn === pendingTurn && !turn.reply} />
-                <ToolRuns tools={turn.tools} onInspect={inspect} />
+                <ToolRuns tools={turn.tools} onInspect={inspectToolOutput} />
 
                 {turn.reply
                   ? <>
@@ -1236,11 +1241,11 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
           {sessionNotice && <Notice tone="good">{sessionNotice}</Notice>}
           {error && <Notice>{typeof error === 'string' ? error : error.message}
             {error instanceof APIError && error.status === 401 && <> · <GatewayKeyLink onNavigate={onNavigate} /></>}
-            <ToolRuns tools={failedTools} onInspect={inspect} /></Notice>}
+            <ToolRuns tools={failedTools} onInspect={inspectToolOutput} /></Notice>}
         </div>
       </div>
 
-      <form className="composer-dock" ref={dock} onSubmit={event => { event.preventDefault(); void send() }}>
+      <form className={'composer-dock' + (paramsOpen || modelOpen ? ' has-popup' : '')} ref={dock} onSubmit={event => { event.preventDefault(); void send() }}>
         <div className="composer-modes">
           <SegmentedTabs ariaLabel="运行模式" options={modeOptions} value={mode}
             onChange={next => requestConversation(next)} disabled={disabled} compact />
@@ -1510,7 +1515,8 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
         }} />
     )}
     {drawer && (
-      <Sheet size="lg" className={drawer.kind === 'diff' ? 'is-diff' : 'is-preview'} title={drawer.title} description={drawer.description || '按需审阅抽屉'} onClose={() => setDrawer(undefined)}>
+      <Sheet size={drawer.kind === 'output' && drawer.content.length < 1200 && drawer.content.split('\n').length < 20 ? 'sm' : 'lg'}
+        className={drawer.kind === 'diff' || drawer.kind === 'output' ? 'is-diff' : 'is-preview'} title={drawer.title} description={drawer.description || '按需审阅抽屉'} onClose={() => setDrawer(undefined)}>
         {drawer.kind === 'html' || drawer.kind === 'mermaid' ? (
           <div className={drawer.kind === 'mermaid' ? 'drawer-mermaid-body' : undefined}>
             <div className="md-code-actions drawer-code-actions">
@@ -1543,7 +1549,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
           </div>
         ) : (
           <>
-            <div className="drawer-diff-content"><DiffBlock content={drawer.content} interactive /></div>
+            <div className="drawer-diff-content"><DiffBlock content={drawer.content} interactive={drawer.kind === 'diff'} /></div>
             {drawerPending && <div className="drawer-approval" ref={setApprovalTarget} />}
             {drawerResult && <div className="drawer-approval"><Notice tone="good">
               {editOutcomeLabels[drawerResult.status] || drawerResult.message || '审批已处理'}

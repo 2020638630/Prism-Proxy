@@ -187,7 +187,7 @@ export function GlassSelect(props: Omit<Parameters<typeof ChoicePopup>[0], 'sear
 
 type DiffLine = { text: string; kind: 'meta' | 'add' | 'del' | 'context' | 'plain'; old?: number; next?: number }
 type DiffRow = { left?: DiffLine; right?: DiffLine; full?: DiffLine }
-const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/
+export const hunkHeader = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/m
 
 function diffLines(content: string): DiffLine[] {
   let old: number | undefined
@@ -244,17 +244,25 @@ function splitDiff(lines: DiffLine[]): DiffRow[] {
   return rows
 }
 
-const diffLexemes = /("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\/\/.*$|#.*$|\b(?:class|def|function|const|let|var|public|private|static|return|if|else|import|from|new|interface|type|export|async|await|null|None|true|false)\b|\b\d+(?:\.\d+)?\b)/g
+const diffTokenKinds = ['str', 'cmt', 'kw', 'num'] as const
+const diffLexemes = /(?<str>"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*')|(?<cmt>\/\/.*$|#.*$)|(?<kw>\b(?:class|def|function|const|let|var|public|private|static|return|if|else|import|from|new|interface|type|export|async|await|null|None|true|false)\b)|(?<num>\b\d+(?:\.\d+)?\b)/g
 
 function diffTokens(text: string) {
-  return text.split(diffLexemes).map((piece, i) =>
-    i % 2 ? <span className="diff-token" key={i}>{piece}</span> : piece)
+  const nodes: ReactNode[] = []
+  let end = 0
+  for (const match of text.matchAll(diffLexemes)) {
+    const kind = diffTokenKinds.find(type => match.groups?.[type] !== undefined)
+    nodes.push(text.slice(end, match.index), <span className="diff-token" data-tok={kind} key={match.index}>{match[0]}</span>)
+    end = match.index + match[0].length
+  }
+  nodes.push(text.slice(end))
+  return nodes
 }
 
 function NumberedDiffLine({ line, side }: { line?: DiffLine; side?: 'old' | 'next' }) {
   if (!line) return <div className="diff-line diff-empty" aria-hidden="true" />
   const numbered = line.kind === 'add' || line.kind === 'del' || line.kind === 'context'
-  return <div className={'diff-line diff-numbered is-' + line.kind}>
+  return <div className={'diff-line diff-numbered is-' + line.kind + (hunkHeader.test(line.text) ? ' diff-hunk' : '')}>
     {side !== 'next' && <span className="diff-gutter" aria-label={line.old !== undefined ? '原行 ' + line.old : undefined}>{line.old}</span>}
     {side !== 'old' && <span className="diff-gutter" aria-label={line.next !== undefined ? '新行 ' + line.next : undefined}>{line.next}</span>}
     <code>{numbered ? diffTokens(side ? line.text.slice(1) : line.text) : line.text}</code>

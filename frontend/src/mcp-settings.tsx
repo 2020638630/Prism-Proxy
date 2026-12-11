@@ -1,7 +1,7 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { APIError, localSettings, mcpRegistryPath, message, type McpRegistry, type McpServer } from './api'
 import { GatewayKeyLink } from './model-controls'
-import { Badge, Notice, SectionHeader, Sheet } from './ui'
+import { Badge, GlassSelect, Notice, SectionHeader, Sheet } from './ui'
 
 type Launch = { command: string; args: string[]; cwd: string | null; risk: McpServer['risk'] }
 type Probe = Launch & { revision: string }
@@ -89,14 +89,15 @@ export function McpSettings({ gatewayKey, onNavigate }: { gatewayKey: string; on
         onClick={() => { setError(undefined); setEditor({ existing: false, draft: empty }) }}>添加服务</button>} />
     {registry?.read_only && <Notice tone="info">来源为 MCP_SERVERS_CONFIG。可探测，配置由环境变量指定的文件维护。</Notice>}
     {!modal && notice}
+    {registry && !registry.read_only && registry.servers.length >= 4 && <p className="micro">已达 4 个服务上限。删除服务后可继续添加。</p>}
     {registry?.servers.length === 0 && <p className="micro">还没有配置 MCP 服务。</p>}
     {registry?.servers.map(server => <div key={server.name} className="mcp-settings-row">
-      <strong>{server.name}</strong><Badge>{server.enabled ? '已启用' : '已停用'}</Badge><Badge>{server.risk}</Badge>
+      <strong>{server.name}</strong><Badge dot tone={server.enabled ? 'good' : 'warn'}>{server.enabled ? '已启用' : '已停用'}</Badge><Badge tone={server.risk === 'network' ? 'warn' : ''}>{server.risk === 'network' ? '联网' : '写入'}</Badge>
       <div className="actions">
         <button type="button" className="btn-soft-glass" disabled={busy} onClick={() => { setError(undefined); setProbe({ name: server.name, workspace: '' }) }}>探测工具</button>
         {!registry.read_only && <>
           <button type="button" className="btn-ghost-glass" disabled={busy} onClick={() => edit(server)}>编辑</button>
-          <button type="button" className="btn-ghost-glass" disabled={busy} onClick={() => { setError(undefined); setDeleting(server.name) }}>删除</button>
+          <button type="button" className="btn-ghost-glass btn-danger-text" disabled={busy} onClick={() => { setError(undefined); setDeleting(server.name) }}>删除</button>
         </>}
       </div>
     </div>)}
@@ -106,21 +107,23 @@ export function McpSettings({ gatewayKey, onNavigate }: { gatewayKey: string; on
         <label className="field">程序绝对路径<input required maxLength={4096} disabled={busy} value={editor.draft.command} onChange={event => updateDraft({ command: event.target.value })} /></label>
         <label className="field">参数（JSON 字符串数组）<textarea rows={3} disabled={busy} value={editor.draft.args} onChange={event => updateDraft({ args: event.target.value })} /></label>
         <label className="field">工作目录（留空沿用当前工作区）<input maxLength={4096} disabled={busy} value={editor.draft.cwd} onChange={event => updateDraft({ cwd: event.target.value })} /></label>
-        <label className="field">风险<select disabled={busy} value={editor.draft.risk} onChange={event => updateDraft({ risk: event.target.value === 'network' ? 'network' : 'write' })}>
-          <option value="write">写入（须审批）</option><option value="network">联网（须审批）</option>
-        </select></label>
+        <div className="field">风险
+          <GlassSelect ariaLabel="MCP 风险" value={editor.draft.risk} disabled={busy}
+            onChange={value => updateDraft({ risk: value === 'network' ? 'network' : 'write' })}
+            options={[{ value: 'write', label: '写入（须审批）' }, { value: 'network', label: '联网（须审批）' }]} />
+        </div>
         {editor.existing ? <label><input type="checkbox" disabled={busy} checked={editor.draft.enabled} onChange={event => updateDraft({ enabled: event.target.checked })} /> 在工作区对话中可选</label> : <p className="micro">新服务保存后默认为停用。</p>}
         <p className="micro">配置会写入本机 JSON。请勿在参数中填入密钥。</p>
-        {notice}<button type="submit" className="button primary" disabled={busy}>保存</button>
+        {notice}<div className="actions"><button type="submit" className="btn-liquid-primary btn-sm" disabled={busy}>保存</button></div>
       </form>
     </Sheet>}
     {deleting && <Sheet title="删除 MCP 服务" description="此操作会移除注册表条目。" onClose={close}>
       <p>确定从本机注册表删除 {deleting}？</p>
-      {notice}<button type="button" className="button danger-filled" disabled={busy} onClick={() => void perform(async () => {
+      {notice}<div className="actions"><button type="button" className="btn-soft-glass btn-danger" disabled={busy} onClick={() => void perform(async () => {
         await localSettings(endpoint(deleting), gatewayKey, 'DELETE')
         setRegistry(await localSettings<McpRegistry>(mcpRegistryPath, gatewayKey))
         setDeleting(undefined)
-      })}>确认删除</button>
+      })}>确认删除</button></div>
     </Sheet>}
     {probe && <Sheet title={'探测工具 · ' + probe.name} description="先检查启动配置，再选择是否执行探测。" onClose={close}>
       <form className="session-dialog-form" onSubmit={runProbe}>
@@ -134,12 +137,14 @@ export function McpSettings({ gatewayKey, onNavigate }: { gatewayKey: string; on
             <dt>工作目录</dt><dd>{probe.plan.cwd}</dd>
           </dl>
         </div>}
-        {probe.tools && <Notice tone="info">{probe.tools.length ? probe.tools.join('、') : '未发现可用工具'} · 探测进程已关闭</Notice>}
+        {probe.tools && <Notice tone={probe.tools.length ? 'good' : 'info'}>{probe.tools.length ? probe.tools.join('、') : '未发现可用工具'} · 探测进程已关闭</Notice>}
         {notice}
+        <div className="actions mcp-probe-actions">
         {probe.plan && !busy && <button type="button" className="btn-ghost-glass" onClick={() => { setProbe({ name: probe.name, workspace: probe.workspace }); setError(undefined) }}>重新预览命令</button>}
-        {!probe.tools && <button type="submit" className="button primary" disabled={busy}>
+        {!probe.tools && <button type="submit" className="btn-liquid-primary btn-sm" disabled={busy}>
           {busy ? '处理中…' : probe.plan ? '确认启动并探测' : '预览启动命令'}
         </button>}
+        </div>
       </form>
     </Sheet>}
   </section>

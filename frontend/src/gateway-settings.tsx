@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { APIError, localSettings, message } from './api'
 import { GatewayKey } from './model-controls'
-import { Badge, Notice, Sheet } from './ui'
+import { Badge, GlassSelect, Notice, Sheet } from './ui'
 
 interface GatewayStatus {
   default_model: string
@@ -59,7 +59,12 @@ export function GatewaySettingsForm({ open, gatewayKey, setGatewayKey, models }:
   }
 
   return <details className="surface gateway-key-settings" open={open || undefined}>
-    <summary>网关鉴权 Key 与默认模型</summary>
+    <summary>网关鉴权 Key 与默认模型
+      {status && <span className="gateway-settings-status">
+        <Badge tone={status.proxy_key_configured ? 'good' : ''}>{status.proxy_key_configured ? 'Key 已配置' : 'Key 未配置'}</Badge>
+        {status.default_model && <span className="micro" title={status.default_model}>{status.default_model}</span>}
+      </span>}
+    </summary>
     <div className="editor-form">
       <GatewayKey value={gatewayKey} onChange={setGatewayKey} />
       <p className="micro">当前标签页使用此凭据访问网关。服务端配置保存在本机，.env 优先。更换后请更新其他客户端的凭据。</p>
@@ -77,13 +82,12 @@ export function GatewaySettingsForm({ open, gatewayKey, setGatewayKey, models }:
           {!status.can_clear_proxy_key && <p className="micro">当前监听方式或跨域设置要求保留网关 Key。</p>}
         </form>
         <form className="editor-form" onSubmit={event => { event.preventDefault(); void save('default-model') }}>
-          <label className="field">默认聊天模型
-            <select value={model} onChange={event => setModel(event.target.value)} disabled={busy}>
-              {!models.includes(model) && <option value={model}>{model || '选择模型'}</option>}
-              {models.map(id => <option key={id}>{id}</option>)}
-            </select>
-          </label>
-          <button type="submit" className="btn-soft-glass" disabled={busy || !models.includes(model) || model === status.default_model}>保存默认模型</button>
+          <div className="field">默认聊天模型
+            <GlassSelect ariaLabel="默认聊天模型" value={model} disabled={busy || !models.length} onChange={setModel}
+              options={[...(!models.includes(model) ? [{ value: model, label: model || '选择模型', disabled: true }] : []),
+                ...models.map(id => ({ value: id, label: id }))]} />
+          </div>
+          <div className="actions"><button type="submit" className="btn-soft-glass" disabled={busy || !models.includes(model) || model === status.default_model}>保存默认模型</button></div>
         </form>
       </>}
       {feedback && <Notice tone={feedback.ok ? 'good' : 'bad'}>{feedback.text}</Notice>}
@@ -112,6 +116,7 @@ export function CustomChannelEditor({ provider, gatewayKey, reload, close }: {
   const [feedback, setFeedback] = useState('')
   const endpoint = provider ? channelsPath + '/' + encodeURIComponent(provider.name) : channelsPath
   const changed = Boolean(provider?.key_configured && base.trim() !== provider?.base_url)
+  const needsKeyAction = changed && !key && keyAction === 'keep'
 
   async function submit(remove = false) {
     setBusy(true)
@@ -145,16 +150,16 @@ export function CustomChannelEditor({ provider, gatewayKey, reload, close }: {
         disabled={busy} value={base} onChange={event => { setBase(event.target.value); setKeyAction('keep') }} /></label>
       <label className="field">新上游 API Key（可选）<input type="password" autoComplete="new-password" maxLength={4096}
         value={key} disabled={busy} onChange={event => setKey(event.target.value)} /></label>
-      {provider?.key_configured && !key && <label className="field">{changed ? '上游地址已改变，请处理旧 Key' : '当前上游 Key 已设置'}
-        <select value={keyAction} onChange={event => setKeyAction(event.target.value)} disabled={busy}>
-          <option value="keep">{changed ? '请选择，也可直接录入新 Key' : '保留当前 Key'}</option>
-          <option value="clear">清除旧 Key</option>
-          {changed && <option value="reuse">我确认将旧 Key 发送到新地址</option>}
-        </select>
-      </label>}
+      {provider?.key_configured && !key && <div className="field">{changed ? '上游地址已改变，请处理旧 Key' : '当前上游 Key 已设置'}
+        <GlassSelect ariaLabel="旧 Key 处理策略" value={keyAction} onChange={setKeyAction} disabled={busy}
+          options={[{ value: 'keep', label: changed ? '选择旧 Key 处理策略' : '保留当前 Key' },
+            { value: 'clear', label: '清除旧 Key' },
+            ...(changed ? [{ value: 'reuse', label: '我确认将旧 Key 发送到新地址' }] : [])]} />
+      </div>}
+      {needsKeyAction && <Notice tone="warn">上游地址已变更。请选择旧 Key 处理策略，或录入新 Key 后保存。</Notice>}
       {feedback && <Notice>{feedback}</Notice>}
       <div className="actions">
-        <button className="btn-liquid-primary btn-sm" disabled={busy || confirmDelete || (changed && !key && keyAction === 'keep')}>保存通道</button>
+        <button className="btn-liquid-primary btn-sm" disabled={busy || confirmDelete || needsKeyAction}>保存通道</button>
         {provider && !confirmDelete && <button type="button" className="btn-soft-glass btn-danger" disabled={busy}
           onClick={() => setConfirmDelete(true)}>删除通道…</button>}
       </div>
@@ -219,18 +224,16 @@ export function ClientConnections({ models, gatewayKey }: { models: string[]; ga
   }
 
   return <details className="surface gateway-key-settings">
-    <summary>客户端接入</summary>
+    <summary>客户端接入<span className="gateway-settings-status"><Badge>{cards.length} 个接入指南</Badge></span></summary>
     <div className="editor-form">
-      <label className="field">目标聊天模型
-        <select value={model} disabled={!hasModel} onChange={event => setSelected(event.target.value)}>
-          {!hasModel && <option value="">请先配置聊天模型</option>}
-          {models.map(id => <option key={id}>{id}</option>)}
-        </select>
-      </label>
+      <div className="field">目标聊天模型
+        <GlassSelect ariaLabel="目标聊天模型" value={model} disabled={!hasModel} onChange={setSelected}
+          options={hasModel ? models.map(id => ({ value: id, label: id })) : [{ value: '', label: '请先配置聊天模型' }]} />
+      </div>
       <div className="actions"><button type="button" className="btn-soft-glass" disabled={probing} onClick={() => void probe()}>
         {probing ? '检查中…' : '本机端点自检'}</button></div>
       {feedback && <Notice tone={feedback.ok ? 'good' : 'bad'}>{feedback.text}</Notice>}
-      {cards.map(card => <details className="data-panel m9-client" key={card.title}>
+      <div className="m9-client-grid">{cards.map(card => <details className="data-panel m9-client" key={card.title}>
         <summary>{card.title} <Badge>{card.status || '配置参考'}</Badge></summary>
         <p className="micro">{card.hint} 将占位符替换为网关 Key。若未启用鉴权，可使用客户端要求的任意占位值。</p>
         <pre>{card.code}</pre>
@@ -244,7 +247,7 @@ export function ClientConnections({ models, gatewayKey }: { models: string[]; ga
             <button type="button" className="btn-soft-glass" disabled={!hasModel} onClick={() => void copy(standard, 'Harness 字段')}>复制 Harness 字段</button>
           </> : <button type="button" className="btn-soft-glass" disabled={!hasModel} onClick={() => void copy(card.code, card.title)}>复制配置</button>}
         </div>
-      </details>)}
+      </details>)}</div>
     </div>
   </details>
 }

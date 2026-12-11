@@ -73,6 +73,24 @@ function checkSessionRail(rail: HTMLElement, rows: HTMLElement[]) {
   }
 }
 
+async function inThreeThemes(assertLayout: (theme: string) => void) {
+  const root = document.documentElement
+  const previous = [root.dataset.theme, root.dataset.contrast]
+  try {
+    for (const [theme, contrast] of [['light', 'normal'], ['dark', 'normal'], ['dark', 'high']]) {
+      root.dataset.theme = theme
+      root.dataset.contrast = contrast
+      await new Promise(resolve => requestAnimationFrame(resolve))
+      assertLayout(contrast === 'high' ? 'high' : theme)
+    }
+  } finally {
+    for (const [i, name] of ['theme', 'contrast'].entries()) {
+      if (previous[i] === undefined) delete root.dataset[name]
+      else root.dataset[name] = previous[i]
+    }
+  }
+}
+
 async function testConsole() {
   const rootNode = document.createElement('div')
   document.body.append(rootNode)
@@ -123,7 +141,12 @@ async function testConsole() {
   const fixtureResponse = (value: unknown) => Response.json(value)
   window.fetch = async (input, init) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : new URL(input.url).pathname
-    if (path === '/healthz' || path === '/local/colab-health') return fixtureResponse({ ok: true, phase: 'idle' })
+    if (path === '/healthz') return fixtureResponse({ ok: true })
+    if (path === '/local/colab-health') return fixtureResponse({ status: 'ok', phase: 'ready', colab_control_available: true })
+    if (path === '/local/colab-usage') return fixtureResponse({ active_assignments: 1, balance: 20 })
+    if (path === '/local/colab-watchdog') return fixtureResponse({ alive: true, gpu_name: 'Fixture GPU', vram_budget: { total_mib: 16000, usable_mib: 15520, reserved_mib: 480, used_mib: 8000, headroom_mib: 7520 } })
+    if (path === '/local/colab-logs') return fixtureResponse({ logs: Array.from({ length: 30 }, (_, i) => 'Fixture log ' + (i + 1)).join('\n') })
+    if (path === '/local/studio-share') return fixtureResponse({ active: false })
     const gatewayFixture = () => ({ default_model: 'fixture/text', proxy_key_configured: true, can_clear_proxy_key: true })
     if (path === '/local/gateway-settings') return fixtureResponse(gatewayFixture())
     if (path === '/local/gateway-settings/proxy-key') {
@@ -214,11 +237,26 @@ async function testConsole() {
     root.render(createElement(App))
     await waitFor(() => location.pathname === '/chat', 'Legacy chat URL did not canonicalize')
     await waitFor(() => rootNode.textContent?.includes('Original response'), 'Stored session did not load')
+    await click(() => button('参数'), 'Parameter trigger missing')
+    const panel = await waitFor(() => rootNode.querySelector<HTMLElement>('.composer-param-panel'), 'Parameter panel missing')
+    await inThreeThemes(() => {
+      const box = panel.getBoundingClientRect()
+      const modes = rootNode.querySelector('.composer-modes')!.getBoundingClientRect()
+      const top = Math.max(box.top, modes.top), bottom = Math.min(box.bottom, modes.bottom)
+      check(bottom > top, 'Expected parameter panel to overlap mode selector')
+      const x = box.left + box.width / 2
+      check(panel.contains(document.elementFromPoint(x, (top + bottom) / 2)), 'Composer modes obscured the parameter panel')
+    })
+    await click(() => button('参数'), 'Parameter trigger missing')
     const timeline = await waitFor(() => rootNode.querySelector<HTMLButtonElement>('.tool-summary'), 'Tool chain summary missing')
     check(timeline.getAttribute('aria-expanded') === 'false' && !rootNode.textContent?.includes('Step output 0'), 'Long tool chain did not start collapsed')
     timeline.click()
     await waitFor(() => rootNode.querySelector('.tool-elapsed')?.textContent === '50 ms', 'Step duration did not render')
     check(!rootNode.textContent?.includes('Step output 0'), 'Opening the timeline exposed verbose output')
+    await click(() => button('查看输出'), 'Tool output drawer trigger missing')
+    const output = await waitFor(() => document.querySelector<HTMLElement>('[role=dialog].is-diff'), 'Tool output drawer missing')
+    check(output.textContent?.includes('Step output 0') && output.getBoundingClientRect().width <= 520, 'Short tool output did not use a compact drawer')
+    await click(() => output.querySelector('[aria-label="关闭"]'), 'Tool output close missing')
     timeline.click()
     const changeOverview = await waitFor(() => rootNode.querySelector('.turn-changes'), 'Turn change overview missing')
     check(changeOverview.querySelectorAll('li').length === 2, 'Turn overview did not group both changed files')
@@ -239,7 +277,20 @@ async function testConsole() {
       check(document.querySelector('.checkpoint-file .diff-unified'), 'Narrow drawer lost the unified diff')
     }
     await click(() => button('撤销此文件'), 'Single-file rollback action missing')
-    await click(() => button('确认回滚'), 'Rollback confirmation missing')
+    const confirm = await waitFor(() => button('确认回滚'), 'Rollback confirmation missing')
+    await waitFor(() => {
+      const sheet = document.querySelector<HTMLElement>('[role="dialog"].is-checkpoint')
+      return sheet && Math.abs(sheet.getBoundingClientRect().right - (innerWidth - 14)) < 1 && getComputedStyle(sheet).transform === 'none'
+    }, 'Checkpoint drawer slide-in did not finish')
+    await inThreeThemes(() => {
+      const box = confirm.getBoundingClientRect()
+      check(confirm.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)), 'Rollback confirmation unreachable')
+      const token = document.querySelector('.checkpoint-file .diff-token[data-tok=kw]')!
+      check(!getComputedStyle(token).textDecorationLine.includes('underline'), 'Diff keyword looks like a link')
+      const hunk = document.querySelector('.checkpoint-file .diff-split > .diff-hunk')
+      if (hunk?.getBoundingClientRect().width) check(hunk.getBoundingClientRect().width >= hunk.parentElement!.clientWidth - 1, 'Hunk heading confined to one column')
+    })
+    confirm.click()
     await waitFor(() => document.querySelector('[role="dialog"]')?.textContent?.includes('检测到冲突：fixture.txt'), 'Rollback conflict did not retain the file name')
     await click(() => button('确认回滚'), 'Rollback could not be retried')
     await waitFor(() => document.querySelector('.checkpoint-file summary')?.textContent?.includes('已回滚'), 'Rollback did not update the file state')
@@ -260,6 +311,7 @@ async function testConsole() {
       const candidate = rootNode.querySelector<HTMLElement>('.session-rail:not(.is-collapsed)')
       return candidate && Math.abs(candidate.getBoundingClientRect().width - 256) < 0.25 ? candidate : null
     }, 'Session rail did not open to 256px')
+    await waitFor(() => !document.documentElement.matches(':active-view-transition'), 'Theme transition did not finish')
     const regular = await waitFor(() => rail.querySelector<HTMLElement>('.session-date-group .session-row:has([aria-label^="重命名 Regular "])'), 'Long regular session missing')
     const workspace = await waitFor(() => rail.querySelector<HTMLElement>('.rail-project-sessions .session-row:has([aria-label^="重命名 Project "])'), 'Long workspace session missing')
     checkSessionRail(rail, [regular, workspace])
@@ -276,6 +328,8 @@ async function testConsole() {
       const result = rail.querySelector<HTMLElement>('.rail-project-sessions .session-row')!
       checkSessionRail(rail, [result])
       const snippet = result.querySelector<HTMLElement>('.session-snippet')!
+      check(snippet.clientWidth >= result.clientWidth - 25, 'Search snippet lost space to actions')
+      check(result.querySelector<HTMLElement>('.session-item-title')!.clientWidth >= result.clientWidth - 25, 'Title lost space to actions')
       check(snippet.scrollWidth > snippet.clientWidth && getComputedStyle(snippet).textOverflow === 'ellipsis', 'Long search snippet did not truncate')
     }
     document.documentElement.dataset.theme = 'light'
@@ -326,9 +380,14 @@ async function testConsole() {
     fill(secret, 'browser-new-fixture')
     await click(() => button('保存服务端 Key'), 'Server key could not be rotated')
     await waitFor(() => sessionStorage.getItem('prism.gateway-key') === 'browser-new-fixture', 'Tab did not switch credentials after successful rotation')
-    await click(() => Array.from(rootNode.querySelectorAll<HTMLElement>('summary')).find(node => node.textContent === '客户端接入'), 'Client connection panel missing')
+    await click(() => Array.from(rootNode.querySelectorAll<HTMLElement>('summary')).find(node => node.textContent?.startsWith('客户端接入')), 'Client connection panel missing')
     const cards = Array.from(rootNode.querySelectorAll('.m9-client'))
     check(cards.length === 6 && cards.some(card => card.textContent?.includes('CodeBuddy / WorkBuddy')), 'Client templates are incomplete')
+    await inThreeThemes(() => {
+      const grid = rootNode.querySelector('.m9-client-grid')!
+      check(getComputedStyle(grid).gridTemplateColumns.split(' ').length >= 2, 'Client grid did not use two columns')
+      check(rootNode.querySelector('[aria-label="默认聊天模型"][aria-haspopup=listbox]'), 'Missing default model picker')
+    })
     check(cards.every(card => !card.textContent?.includes(activeGatewayKey)), 'A client template exposed the gateway key')
     await click(() => button('本机端点自检'), 'Local probe missing')
     await waitFor(() => modelProbe === 1 && rootNode.textContent?.includes('鉴权与模型列表读取通过'), 'Local endpoint probe did not complete')
@@ -354,6 +413,24 @@ async function testConsole() {
     await click(() => button('确认启动并探测'), 'MCP confirmation button missing')
     await waitFor(() => document.querySelector('[role="dialog"]')?.textContent?.includes('sample_tool'), 'MCP result missing')
     check(mcpRuns === 1, 'MCP probe did not run exactly once')
+    await inThreeThemes(() => {
+      check(document.querySelector('[role="dialog"] .notice.good'), 'Successful MCP probe lacks success state')
+      check(getComputedStyle(launch).backgroundColor !== 'rgba(0, 0, 0, 0)', 'Launch preview has no surface')
+    })
+    await click(() => document.querySelector('[role="dialog"] [aria-label="关闭"]'), 'Probe close missing')
+    localStorage.removeItem('prism.colab-tray')
+    await click(() => button('Colab 算力'), 'Studio navigation missing')
+    await click(() => button('展开细节'), 'Studio detail toggle missing')
+    await waitFor(() => rootNode.querySelector('.log-view pre')?.textContent?.endsWith('Fixture log 30'), 'Studio fixture logs missing')
+    const measurements: Record<string, number[]> = {}
+    await inThreeThemes(theme => {
+      const module = rootNode.querySelector('.studio-module')!
+      const nodes = ['h1', '.parameter-card textarea', '.parameter-card button[type=submit]'].map(selector => module.querySelector(selector)!)
+      const bounds = nodes.map(node => node.getBoundingClientRect())
+      measurements[theme] = bounds.map(box => Number(box.bottom.toFixed(2)))
+      if (innerWidth === 1447) check(bounds.every(box => box.height > 0 && box.top >= 0 && box.bottom <= 802), 'Studio controls below first fold ' + JSON.stringify(measurements))
+    })
+    document.body.dataset.studioBounds = JSON.stringify(measurements)
   } finally {
     root.unmount()
     rootNode.remove()

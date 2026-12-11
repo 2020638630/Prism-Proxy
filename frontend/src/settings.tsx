@@ -280,7 +280,7 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
       gatewayKey={gatewayKey} reload={reload} close={() => setCustomEditor(undefined)} />}
     {editingKey?.api_key_env ? <ProviderKeyEditor key={editingKey.name} provider={editingKey} reload={reload}
       close={() => setKeyProvider(undefined)} onNavigate={onNavigate} /> :
-    (editor || googleOpen) && <Sheet title={editor ? '管理模型 · ' + providerLabel(editor.name).title : 'Google 平台配置'}
+    (editor || googleOpen) && <Sheet size={editor && discovered ? 'lg' : 'sm'} title={editor ? '管理模型 · ' + providerLabel(editor.name).title : 'Google 平台配置'}
       description={editor ? '填写上游模型 ID，每行一个。保存后更新模型发现和路由。' : '各服务单独管理。'}
       onClose={() => { if (!saving && !discovering) { setEditor(undefined); setGoogleOpen(false) } }}>
       {editor ? <form className="editor-form" onSubmit={event => { event.preventDefault(); void saveModels(editor) }}>
@@ -296,14 +296,24 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
         {editor.kind === 'chat' && <button type="button" className="btn-soft-glass" disabled={discovering || Boolean(saving)}
           onClick={() => void discover(editor)}>{discovering ? '拉取中…' : '拉取上游模型'}</button>}
         {discovered && <fieldset className="m9-discovered"><legend>选择要合并的模型</legend>
-          {discovered.length ? discovered.map(model => <label key={model}>
-            <input type="checkbox" checked={selectedModels.includes(model)}
-              onChange={event => setSelectedModels(event.target.checked ? [...selectedModels, model] : selectedModels.filter(value => value !== model))} />{model}
-          </label>) : <p>上游未返回可用的模型 ID。</p>}
-          <button type="button" className="btn-soft-glass" disabled={!selectedModels.length} onClick={() => {
-            setList([...new Set([...list.split(/\r?\n/).map(value => value.trim()).filter(Boolean), ...selectedModels])].join('\n'))
-            setDiscovered(undefined)
-          }}>合并所选</button>
+          {discovered.length ? <>
+            <div className="actions m9-discovered-toolbar">
+              <span className="micro" role="status">已选 {selectedModels.length} / {discovered.length} 项</span>
+              <button type="button" className="btn-ghost-glass btn-sm" disabled={selectedModels.length === discovered.length}
+                onClick={() => setSelectedModels(discovered)}>全选</button>
+              <button type="button" className="btn-ghost-glass btn-sm" disabled={!selectedModels.length}
+                onClick={() => setSelectedModels([])}>清空</button>
+            </div>
+            <div className="m9-discovered-models">{discovered.map(model => <label key={model} title={model}>
+              <input type="checkbox" checked={selectedModels.includes(model)}
+                onChange={event => setSelectedModels(event.target.checked ? [...selectedModels, model] : selectedModels.filter(value => value !== model))} />
+              <span>{model}</span>
+            </label>)}</div>
+            <div className="actions"><button type="button" className="btn-soft-glass" disabled={!selectedModels.length} onClick={() => {
+              setList([...new Set([...list.split(/\r?\n/).map(value => value.trim()).filter(Boolean), ...selectedModels])].join('\n'))
+              setDiscovered(undefined)
+            }}>合并所选</button></div>
+          </> : <p>上游未返回可用的模型 ID。</p>}
         </fieldset>}
         {editError && <Notice>{editError}</Notice>}
         <div className="actions"><button className="btn-liquid-primary btn-sm" disabled={Boolean(saving) || discovering}>{saving ? '保存中…' : '保存模型列表'}</button>
