@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -20,13 +19,14 @@ const browser = [
 ].find(path => path && existsSync(path))
 assert(browser, 'Set PRISM_PREVIEW_BROWSER to a Chromium browser executable.')
 
+const externalHosts = new Set()
 let resourceRequests = 0
 const scratch = await mkdtemp(join(tmpdir(), 'prism-preview-browser-'))
 const profile = join(scratch, 'chromium')
 const vite = await createVite({
   root: frontend,
   cacheDir: join(scratch, 'vite-cache'),
-  server: { middlewareMode: true, hmr: false },
+  server: { host: '127.0.0.1', port: 0, strictPort: true },
   plugins: [{
     name: 'preview-test-resource',
     configureServer({ middlewares }) {
@@ -38,7 +38,7 @@ const vite = await createVite({
     },
   }],
 })
-const server = createServer(vite.middlewares)
+const server = vite.httpServer
 let child
 let socket
 let stderr = ''
@@ -78,7 +78,7 @@ function cdp(method, params = {}) {
 }
 
 try {
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  await vite.listen()
   const childArgs = [
     '--headless', '--disable-background-networking', '--disable-component-update',
     '--disable-gpu', '--no-first-run', '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank',
@@ -103,11 +103,15 @@ try {
       const finish = pending.get(message.id)
       pending.delete(message.id)
       finish(message)
+    } else if (['Network.requestWillBeSent', 'Network.webSocketCreated'].includes(message.method)) {
+      const url = new URL(message.params.request?.url ?? message.params.url)
+      if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol) && url.host !== '127.0.0.1:' + server.address().port) externalHosts.add(url.host)
     } else if (message.method === 'Log.entryAdded') {
       consoleErrors.push(message.params.entry.text)
     }
   })
   await cdp('Log.enable')
+  await cdp('Network.enable')
   for (const [width, height] of [[1447, 802], [1024, 755]]) {
     await cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false })
     const url = 'http://127.0.0.1:' + server.address().port + '/tests/preview-security.html?viewport=' + width
@@ -120,9 +124,10 @@ try {
       const result = response.result.value
       return result?.url === url && result.status && result.status !== 'running' && result
     })
+    assert.deepEqual([...externalHosts], [], "Preview attempted an external connection")
     assert.equal(resourceRequests, 0, 'The local probe endpoint received a preview request')
     assert.equal(result.status, 'passed', width + '×' + height + ': ' + result.text + '\\n' + consoleErrors.join('\\n'))
-    console.log('Preview regression passed at ' + width + '×' + height + ' with zero requests to the probe endpoint.')
+    console.log('Preview regression passed at ' + width + '×' + height + ' with zero external connections and zero requests to the probe endpoint.')
   }
 } finally {
   socket?.close()
@@ -131,7 +136,6 @@ try {
     child.kill()
     await Promise.race([closed, delay(1000)])
   }
-  await new Promise(resolve => server.close(resolve))
   await vite.close()
   await rm(scratch, { recursive: true, force: true, maxRetries: 4 })
 }

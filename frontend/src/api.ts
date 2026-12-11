@@ -1,5 +1,5 @@
 interface DesktopRuntime {
-  core: { invoke<T>(command: 'desktop_status' | 'desktop_contrast', args?: { high: boolean }): Promise<T> }
+  core: { invoke<T>(command: 'desktop_status' | 'desktop_contrast' | 'desktop_update_status' | 'desktop_check_update' | 'desktop_set_auto_update' | 'desktop_open_release', args?: { high: boolean } | { enabled: boolean }): Promise<T> }
   window: { getCurrentWindow(): { minimize(): Promise<void>; toggleMaximize(): Promise<void>; hide(): Promise<void> } }
 }
 

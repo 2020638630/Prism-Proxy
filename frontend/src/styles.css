@@ -2422,3 +2422,12 @@ html:not([data-theme="dark"]) .preset:not([aria-pressed=true]) { background: var
 .orchestration-card :is(ol,ul) { padding-inline-start:1.5em; }
 .orchestration-card section { border-top:1px solid var(--data-border); padding-top:10px; }
 .orchestration-card .actions { flex-wrap:wrap; margin-top:8px; }
+
+.desktop-updates {
+  display: grid;
+  gap: 8px;
+  border-top: 1px solid var(--glass-border);
+  padding-top: 8px;
+}
+.desktop-updates > button, .desktop-updates small { justify-self: start; }
+.desktop-updates p { margin: 4px 0 8px; }

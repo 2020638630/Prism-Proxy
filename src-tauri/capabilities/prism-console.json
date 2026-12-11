@@ -5,6 +5,10 @@
   "local": false,
   "remote": { "urls": ["http://127.0.0.1:4000/*"] },
   "permissions": [
+    "allow-desktop-update-status",
+    "allow-desktop-check-update",
+    "allow-desktop-set-auto-update",
+    "allow-desktop-open-release",
     "allow-desktop-status",
     "allow-desktop-contrast",
     "core:window:allow-minimize",

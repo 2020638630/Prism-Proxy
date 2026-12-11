@@ -116,6 +116,33 @@ export function App() {
       ? 'high' : 'normal',
   )
   const [appearanceOpen, setAppearanceOpen] = useState(false)
+  type UpdateStatus = { automatic: boolean; last_attempt: number | null; available: string | null }
+  const [update, setUpdate] = useState<UpdateStatus>()
+  const [checking, setChecking] = useState(false)
+  const [updateError, setUpdateError] = useState('')
+  useEffect(() => {
+    if (!desktop || !appearanceOpen) return
+    let active = true
+    void desktop.core.invoke<UpdateStatus>('desktop_update_status').then(
+      value => { if (active) setUpdate(value) },
+      () => { if (active) setUpdateError('无法读取更新设置') },
+    )
+    return () => { active = false }
+  }, [desktop, appearanceOpen])
+
+  async function changeUpdate(action: 'desktop_set_auto_update' | 'desktop_check_update', enabled?: boolean) {
+    if (!desktop || checking) return
+    setChecking(true)
+    setUpdateError('')
+    try {
+      setUpdate(await desktop.core.invoke<UpdateStatus>(action, enabled === undefined ? undefined : { enabled }))
+    } catch {
+      setUpdateError('无法访问更新设置，请稍后再试')
+    } finally {
+      setChecking(false)
+    }
+  }
+
   const appearanceRef = useRef<HTMLDivElement>(null)
   const colab = useColabHealth()
 
@@ -386,6 +413,27 @@ export function App() {
                 <span>关于 / 桌面实例</span>
                 <span className="desktop-about-value tabular" title={desktopStatus}>{desktopStatus}</span>
               </div>}
+              {desktop && <section className="desktop-updates" aria-label="桌面更新">
+                <div className="popover-row">
+                  <span>自动检查更新</span>
+                  <Switch.Root className="switch" aria-label="自动检查更新" checked={update?.automatic ?? false}
+                    disabled={!update || checking} onCheckedChange={enabled => void changeUpdate('desktop_set_auto_update', enabled)}>
+                    <Switch.Thumb />
+                  </Switch.Root>
+                </div>
+                <button type="button" className="btn-soft-glass btn-sm" disabled={checking}
+                  onClick={() => void changeUpdate('desktop_check_update')}>{checking ? '处理中…' : '检查更新'}</button>
+                {update?.last_attempt && <small>上次尝试 · {new Date(update.last_attempt * 1000).toLocaleString()}</small>}
+                {update?.available && <div role="status">
+                  <strong>可更新至 v{update.available}</strong>
+                  <p>安装前请核对 SHA256SUMS.txt。</p>
+                  <button type="button" className="btn-soft-glass btn-sm" onClick={() => {
+                    void desktop.core.invoke('desktop_open_release').catch(() => setUpdateError('无法打开下载页'))
+                  }}>打开下载页</button>
+                </div>}
+                {updateError && <small role="status">{updateError}</small>}
+              </section>}
+
             </div>
           )}
         </div>

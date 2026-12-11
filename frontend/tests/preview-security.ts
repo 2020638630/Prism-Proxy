@@ -95,6 +95,15 @@ async function testConsole() {
   const rootNode = document.createElement('div')
   document.body.append(rootNode)
   const root = createRoot(rootNode)
+  const commands: string[] = []
+  let autoUpdates = true
+  const bridge = { core: { invoke: async (command: string, args?: { enabled: boolean }) => {
+    commands.push(command)
+    if (command === 'desktop_status') return 'Prism 1.2.0'
+    if (command === 'desktop_set_auto_update') autoUpdates = !!args?.enabled
+    return { automatic: autoUpdates, available: '1.3.0', last_attempt: 100000 }
+  } } }
+  Object.defineProperty(window, '__TAURI__', { configurable: true, value: bridge })
   const originalFetch = window.fetch
   const originalMatch = window.matchMedia
   const media = new EventTarget() as MediaQueryList
@@ -483,7 +492,21 @@ async function testConsole() {
     fill(composer,'Plan an offline task')
     await click(()=>rootNode.querySelector('button[aria-label="发送"]:not(:disabled)'),'Automatic task send unavailable')
     await waitFor(()=>autoExecuted && rootNode.querySelectorAll('[aria-label="计划卡"]').length===2,'Automatic approval did not open its second request')
+    check(commands.length === 0, 'Web console invoked a native command')
+    Object.defineProperty(window, '__TAURI_INTERNALS__', { configurable: true, value: {} })
+    await click(() => rootNode.querySelector('[aria-label="外观与对比度设置"]'), 'Appearance missing')
+    const toggle = await waitFor(() => rootNode.querySelector<HTMLButtonElement>('[aria-label="自动检查更新"]:not(:disabled)'), 'Native update settings unavailable')
+    check(rootNode.querySelector('.desktop-updates')?.textContent?.includes('SHA256SUMS.txt'), 'Missing verification reminder')
+    check(rootNode.querySelector('.desktop-updates')?.textContent?.includes('1.3.0'), 'Missing update version')
+    toggle.click()
+    await waitFor(() => toggle.getAttribute('aria-checked') === 'false', 'Automatic check was not disabled')
+    await click(() => button('检查更新'), 'Manual check missing')
+    await waitFor(() => commands.includes('desktop_check_update'), 'Manual check did not reach native bridge')
+    await click(() => button('打开下载页'), 'Release page missing')
+    check(!autoUpdates && commands.includes('desktop_open_release'), 'Native release action missing')
   } finally {
+    Reflect.deleteProperty(window, '__TAURI_INTERNALS__')
+    Reflect.deleteProperty(window, '__TAURI__')
     root.unmount()
     rootNode.remove()
     window.fetch = originalFetch

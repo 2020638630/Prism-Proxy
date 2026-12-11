@@ -248,6 +248,11 @@ fn plain_path(path: &Path, directory: bool) -> bool {
 
 #[cfg(windows)]
 fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
+    pin_windows(path, false)
+}
+
+#[cfg(windows)]
+fn pin_windows(path: &Path, create: bool) -> io::Result<Vec<fs::File>> {
     if !local_path(path) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -256,11 +261,25 @@ fn pin_directory(path: &Path) -> io::Result<Vec<fs::File>> {
     ancestors
         .into_iter()
         .map(|directory| {
-            let handle = fs::OpenOptions::new()
-                .access_mode(0)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(directory)?;
+            let open = || {
+                fs::OpenOptions::new()
+                    .access_mode(0)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(directory)
+            };
+            let handle = match open() {
+                Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
+                    // Parent handles remain open while creating and validating each child.
+                    match fs::create_dir(directory) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e),
+                    }
+                    open()?
+                }
+                result => result?,
+            };
             let info = handle.metadata()?;
             if !info.is_dir() || reparse(&info) {
                 return Err(io::Error::other(
@@ -381,27 +400,51 @@ pub(crate) fn project_root(config: &Path, resources: &Path) -> RootChoice {
     )
 }
 
-#[cfg(windows)]
 fn saved_root(config: &Path) -> Option<PathBuf> {
-    let config = normalize_local_path(config)?;
-    if !plain_path(&config, false) {
-        return None;
-    }
+    let saved: DesktopConfig = serde_json::from_slice(&read_config(config).ok()?).ok()?;
+    normalize_local_path(&saved.project_root)
+}
+
+pub(crate) fn read_config(path: &Path) -> io::Result<Vec<u8>> {
+    let path = normalize_local_path(path).ok_or(io::ErrorKind::InvalidInput)?;
+    let parent = pin_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    #[cfg(windows)]
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&config)
-        .ok()?;
-    if reparse(&file.metadata().ok()?) {
-        return None;
+        .open(&path)?;
+    #[cfg(unix)]
+    let file = open_at(
+        parent.last().unwrap(),
+        &unix_name(path.file_name().ok_or(io::ErrorKind::InvalidInput)?)?,
+        libc::O_RDONLY | libc::O_NONBLOCK,
+    )?;
+    let metadata = file.metadata()?;
+    #[cfg(windows)]
+    if reparse(&metadata) {
+        return Err(io::Error::other("unsafe config path"));
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a config file"));
     }
     let mut bytes = Vec::new();
-    file.take(32769).read_to_end(&mut bytes).ok()?;
+    file.take(32769).read_to_end(&mut bytes)?;
+    drop(parent);
     if bytes.len() > 32768 {
-        return None;
+        return Err(io::ErrorKind::InvalidData.into());
     }
-    let config: DesktopConfig = serde_json::from_slice(&bytes).ok()?;
-    normalize_local_path(&config.project_root)
+    Ok(bytes)
+}
+
+pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
+    let root = normalize_local_path(&root).ok_or(io::ErrorKind::InvalidInput)?;
+    if !usable_root(&root) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    write_config(
+        config,
+        &serde_json::to_vec(&DesktopConfig { project_root: root })?,
+    )
 }
 
 fn discover_root(
@@ -461,36 +504,13 @@ fn discover_root(
 }
 
 #[cfg(windows)]
-pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
-    let Some(config) = normalize_local_path(config) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid project or config location",
-        ));
-    };
-    let Some(root) = normalize_local_path(&root) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid project or config location",
-        ));
-    };
-    if !usable_root(&root) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid project or config location",
-        ));
-    }
+pub(crate) fn write_config(config: &Path, content: &[u8]) -> io::Result<()> {
+    let config = normalize_local_path(config).ok_or(io::ErrorKind::InvalidInput)?;
     let directory = config.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let existing = directory
-        .ancestors()
-        .find(|part| fs::symlink_metadata(part).is_ok());
-    let _ancestors = pin_directory(existing.ok_or(io::ErrorKind::InvalidInput)?)?;
-    fs::create_dir_all(directory)?;
-    let _directory = pin_directory(directory)?;
+    let _directory = pin_windows(directory, true)?;
     if fs::symlink_metadata(&config).is_ok_and(|meta| reparse(&meta) || !meta.is_file()) {
         return Err(io::Error::other("unsafe desktop config path"));
     }
-    let content = serde_json::to_vec(&DesktopConfig { project_root: root })?;
     if content.len() > 32768 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -506,7 +526,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
         .create_new(true)
         .write(true)
         .open(&temporary)?;
-    let written = file.write_all(&content).and_then(|()| file.sync_all());
+    let written = file.write_all(content).and_then(|()| file.sync_all());
     drop(file);
     let result = written.and_then(|()| {
         let wide = |path: &Path| {
@@ -637,28 +657,8 @@ fn plain_file_metadata(path: &Path) -> Option<fs::Metadata> {
 }
 
 #[cfg(unix)]
-fn saved_root(config: &Path) -> Option<PathBuf> {
+pub(crate) fn write_config(config: &Path, content: &[u8]) -> io::Result<()> {
     if !local_path(config) {
-        return None;
-    }
-    let chain = pin_directory(config.parent()?).ok()?;
-    let name = unix_name(config.file_name()?).ok()?;
-    let file = open_at(chain.last()?, &name, libc::O_RDONLY | libc::O_NONBLOCK).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(32769).read_to_end(&mut bytes).ok()?;
-    if bytes.len() > 32768 {
-        return None;
-    }
-    let saved: DesktopConfig = serde_json::from_slice(&bytes).ok()?;
-    normalize_local_path(&saved.project_root)
-}
-
-#[cfg(unix)]
-pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
-    if !local_path(config) || !usable_root(&root) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let chain = pin_unix(config.parent().ok_or(io::ErrorKind::InvalidInput)?, true)?;
@@ -669,7 +669,6 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         _ => return Err(io::Error::other("unsafe desktop config path")),
     }
-    let content = serde_json::to_vec(&DesktopConfig { project_root: root })?;
     if content.len() > 32768 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -689,7 +688,7 @@ pub(crate) fn save_root(config: &Path, root: PathBuf) -> io::Result<()> {
     )?;
     let fd = directory.as_raw_fd();
     let result = file
-        .write_all(&content)
+        .write_all(content)
         .and_then(|()| file.sync_all())
         .and_then(|()| {
             // Use the held directory descriptor even if the configured pathname is renamed.

@@ -128,7 +128,15 @@ git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 - 「Colab 看门狗」点击后读取当前状态，下一次打开托盘菜单可见结果。启动或释放 Colab 算力仍在控制台进行。
 - 桌面主窗口只导航到固定的本地控制台页面，窗口能力只授予 `127.0.0.1:4000` 的主 WebView。如需打开外部链接，请复制链接到系统浏览器。
 
-### 构建 1.1.0 独立安装包
+### 从 1.1.0 升级
+
+1. 备份用户数据目录（包含密钥，请妥善保管），从托盘菜单彻底退出 Prism。若另行启动了外部网关，单独管理该实例。
+2. 在同一 Release 下载平台安装包与 `SHA256SUMS.txt`，按下文核验文件名与 SHA-256。Windows 在原安装位置运行 `Prism_1.2.0_x64-setup.exe`，macOS 将已核验的 Prism.app 替换到原位置。
+3. 沿用原用户账户及数据目录启动。在控制台检查既有模型、预算、用量及历史会话。用户自定义数据目录的安装需保留原 `PRISM_DATA_DIR` 配置。
+
+桌面壳默认至多每 24 小时查询一次 GitHub 最新正式版。桌面「外观与对比度设置」提供「自动检查更新」开关和「检查更新」按钮，关闭自动检查后仍可手动检查。开关、最近尝试时间与缓存版本保存在 Tauri 应用配置目录的 `update-settings.json`。离线或请求受限时沿用缓存。有更新时可手动打开固定发布页，校验和安装均由用户执行。纯 Web 控制台不执行版本查询。
+
+### 构建 1.2.0 独立安装包
 
 在 Windows x64 构建机安装 Python 3.12+、Node 22、Rust MSVC 工具链、Visual Studio C++ Build Tools 和 Windows SDK。然后在仓库根目录执行。
 
@@ -156,7 +164,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml -- --ignored managed_py
 
 ```powershell
 $release = Resolve-Path 'src-tauri/target/release'
-$entries = 'bundle/nsis/Prism_1.1.0_x64-setup.exe', 'prism-desktop.exe'
+$entries = 'bundle/nsis/Prism_1.2.0_x64-setup.exe', 'prism-desktop.exe'
 $sums = $entries | ForEach-Object {
   $item = Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $release $_)
   '{0}  {1}' -f $item.Hash.ToLowerInvariant(), $_
@@ -204,7 +212,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml
 ### 下载校验与首次打开
 
 ```bash
-shasum -a 256 Prism_1.1.0_arm64*.dmg
+shasum -a 256 Prism_1.2.0_arm64*.dmg
 ```
 
 将输出与同一发布的 `SHA256SUMS.txt` 对应行比较。打开 DMG 并将 Prism 拖入「应用程序」。确认签名状态和来源后，社区包可以在「系统设置 → 隐私与安全性」选择「仍要打开」。也可对已核验且信任的这一个安装副本运行以下命令，再重新打开应用。

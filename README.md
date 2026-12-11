@@ -93,7 +93,9 @@ npm --prefix frontend run test:preview
 
 ## Windows 原生桌面端
 
-Windows 10/11 x64 可安装 `Prism_1.1.0_x64-setup.exe`。安装包含独立 CPython、网关与控制台，安装机器无需预装 Python、Node 或 Rust。缺少 WebView2 时，安装程序通过在线引导获取运行时。
+桌面端的「外观与对比度设置」可查看新版本、关闭自动检查或手动检查。打开下载页后，请核对同一 Release 的 `SHA256SUMS.txt`，再覆盖安装。
+
+Windows 10/11 x64 可安装 `Prism_1.2.0_x64-setup.exe`。安装包含独立 CPython、网关与控制台，安装机器无需预装 Python、Node 或 Rust。缺少 WebView2 时，安装程序通过在线引导获取运行时。
 
 Prism 优先复用已运行的本机网关，其次使用显式设置或保存的开发目录，最后使用内置运行时。版本和 Git 短 SHA 可在引导页、托盘及桌面控制台核对。
 
@@ -101,7 +103,7 @@ Prism 优先复用已运行的本机网关，其次使用显式设置或保存�
 
 ## macOS 原生桌面端
 
-1.1.0 发布流水线为 Apple Silicon 生成独立 `.dmg` 和 `.app.zip`，应用内置 Python、网关和控制台，用户无需预装开发工具。在 GitHub Releases 下载对应产物及 `SHA256SUMS.txt`。带 `_unnotarized` 的社区包需按系统的首次打开流程处理。Intel Mac 提供独立运行时锁和原生源码构建路径，发布流水线目前只构建 Apple Silicon。构建、校验与真机验收见 [macOS 桌面端](OPERATIONS.md#macos-桌面端)。
+1.2.0 发布流水线为 Apple Silicon 生成独立 `.dmg` 和 `.app.zip`，应用内置 Python、网关和控制台，用户无需预装开发工具。在 GitHub Releases 下载对应产物及 `SHA256SUMS.txt`。带 `_unnotarized` 的社区包需按系统的首次打开流程处理。Intel Mac 提供独立运行时锁和原生源码构建路径，发布流水线目前只构建 Apple Silicon。构建、校验与真机验收见 [macOS 桌面端](OPERATIONS.md#macos-桌面端)。
 
 ## 自定义通道与客户端接入
 

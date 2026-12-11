@@ -110,6 +110,10 @@ fn main() {
 
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
+            "desktop_update_status",
+            "desktop_check_update",
+            "desktop_set_auto_update",
+            "desktop_open_release",
             "desktop_status",
             "desktop_contrast",
             "bootstrap_status",

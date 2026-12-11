@@ -1,5 +1,6 @@
 mod gateway;
 mod process;
+mod updates;
 
 use std::{
     path::{Path, PathBuf},
@@ -390,6 +391,52 @@ async fn open_logs_dir(window: WebviewWindow) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn desktop_update_status(
+    window: WebviewWindow,
+    state: tauri::State<'_, std::sync::Arc<updates::Updates>>,
+) -> Result<updates::Status, &'static str> {
+    validate_console(&window)?;
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.status())
+        .await
+        .map_err(|_| "更新检查不可用")?
+        .map_err(|_| "无法访问更新设置")
+}
+
+#[tauri::command]
+async fn desktop_check_update(
+    window: WebviewWindow,
+    state: tauri::State<'_, std::sync::Arc<updates::Updates>>,
+) -> Result<updates::Status, &'static str> {
+    validate_console(&window)?;
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.check(true))
+        .await
+        .map_err(|_| "更新检查不可用")?
+        .map_err(|_| "无法访问更新设置")
+}
+
+#[tauri::command]
+async fn desktop_set_auto_update(
+    window: WebviewWindow,
+    state: tauri::State<'_, std::sync::Arc<updates::Updates>>,
+    enabled: bool,
+) -> Result<updates::Status, &'static str> {
+    validate_console(&window)?;
+    let service = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || service.enable(enabled))
+        .await
+        .map_err(|_| "更新检查不可用")?
+        .map_err(|_| "无法访问更新设置")
+}
+
+#[tauri::command]
+fn desktop_open_release(window: WebviewWindow) -> Result<(), &'static str> {
+    validate_console(&window)?;
+    updates::open_release().map_err(|_| "无法打开发布页")
+}
+
+#[tauri::command]
 fn desktop_status(
     window: WebviewWindow,
     state: tauri::State<'_, Desktop>,
@@ -678,6 +725,10 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            desktop_update_status,
+            desktop_check_update,
+            desktop_set_auto_update,
+            desktop_open_release,
             desktop_status,
             desktop_contrast,
             bootstrap_status,
@@ -691,6 +742,18 @@ pub fn run() {
             let config = gateway::normalize_local_path(&app_data)
                 .unwrap_or(app_data)
                 .join("desktop-config.json");
+            if let Ok(dir) = app.path().app_config_dir() {
+                let updates =
+                    std::sync::Arc::new(updates::Updates::new(dir.join("update-settings.json")));
+                app.manage(updates.clone());
+                // Advisory checks must never prevent the gateway from starting.
+                let _ = thread::Builder::new()
+                    .name("release-check".into())
+                    .spawn(move || loop {
+                        let _ = updates.check(false);
+                        thread::sleep(std::time::Duration::from_secs(3600));
+                    });
+            }
             let resource_dir = app.path().resource_dir()?;
             let resources = gateway::normalize_local_path(&resource_dir).unwrap_or(resource_dir);
             app.manage(Desktop {
@@ -767,6 +830,23 @@ mod tests {
         assert_eq!(console["local"], false);
         assert_eq!(startup["local"], true);
         assert!(startup.get("remote").is_none());
+        for permission in [
+            "allow-desktop-update-status",
+            "allow-desktop-set-auto-update",
+            "allow-desktop-check-update",
+            "allow-desktop-open-release",
+        ] {
+            assert!(console["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == permission));
+            assert!(!startup["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p == permission));
+        }
         for permission in [
             "allow-bootstrap-status",
             "allow-retry-gateway",
