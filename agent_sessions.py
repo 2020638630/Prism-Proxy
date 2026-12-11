@@ -1,6 +1,7 @@
 """Local append-only conversation and file-undo journal for the console Agent."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from itertools import islice
 import json
 import logging
@@ -9,7 +10,7 @@ from math import inf, nextafter
 import os
 from pathlib import Path
 import re
-from threading import RLock
+from threading import Lock, RLock
 from time import time
 from uuid import UUID, uuid4
 
@@ -17,6 +18,7 @@ from app_paths import sessions_dir
 from local_paths import is_plain_file, pin_directory
 
 _LOG = logging.getLogger(__name__)
+stage_audit = ContextVar("prism_stage_audit", default=None)
 _MAX_JOURNAL = 64 * 1024 * 1024
 _MAX_SUMMARY = 64 * 1024
 _SEARCH_ENTRIES = 1024
@@ -220,6 +222,22 @@ def _turns(records):
                         "auto_edits": [],
                     }
                 )
+                if record.get("plan_id"):
+                    turns[-1].update(
+                        {
+                            key: record[key]
+                            for key in (
+                                "stage",
+                                "role",
+                                "model",
+                                "task_id",
+                                "plan_id",
+                                "revision",
+                                "parent_task_id",
+                            )
+                            if key in record
+                        }
+                    )
                 if turn_id := ui.get("turn_id"):
                     turns[-1]["turn_id"] = turn_id
                     turns[-1]["changes"] = changes.get(turn_id, [])
@@ -314,6 +332,8 @@ class AgentSessionStore:
         self.root = Path(root).absolute()
         self._lock = RLock()
         self._active = set()
+        self._executing_checkpoints = {}
+        self._writer_id = uuid4().hex
         self._last_timestamp = 0.0
 
     def _path(self, session_id):
@@ -378,7 +398,12 @@ class AgentSessionStore:
         self._last_timestamp = max(time(), nextafter(self._last_timestamp, inf))
         line = (
             json.dumps(
-                {"type": kind, "at": self._last_timestamp, **fields},
+                {
+                    "type": kind,
+                    "at": self._last_timestamp,
+                    **(stage_audit.get() or {}),
+                    **fields,
+                },
                 ensure_ascii=False,
                 allow_nan=False,
                 separators=(",", ":"),
@@ -538,11 +563,126 @@ class AgentSessionStore:
                 raise KeyError("会话不存在。") from error
         return self._detail(rows)
 
+    def open_execution_checkpoints(self, session_id, turn_id):
+        with self._lock:
+            self._executing_checkpoints[_uuid(session_id)] = (_uuid(turn_id), Lock())
+
+    def seal_execution_checkpoints(self, session_id):
+        # Stop admission, then wait for an already admitted rollback to commit.
+        with self._lock:
+            gate = self._executing_checkpoints.pop(_uuid(session_id), None)
+        if gate:
+            with gate[1]:
+                pass
+
+    @contextmanager
+    def _checkpoint_turn(self, session_id, turn_id):
+        identifier = _uuid(session_id)
+        with self._lock:
+            gate = self._executing_checkpoints.get(identifier)
+        if gate and gate[0] == turn_id:
+            with gate[1]:
+                with self._lock:
+                    if self._executing_checkpoints.get(identifier) is not gate:
+                        raise ValueError("复核快照已封存，请在回合结束后撤销。")
+                yield
+        else:
+            with self.turn(identifier):
+                yield
+
     @staticmethod
-    def _detail(rows):
+    @contextmanager
+    def _plan_writer(root, name):
+        # Reserve a byte beyond the maximum journal length so Windows readers
+        # can still read committed records. Closing the fd also releases the
+        # lock after exceptions or a process exit.
+        fd = root.open_write(name, exclusive=False)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                os.lseek(fd, _MAX_JOURNAL + 1, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield os.fstat(fd)
+        finally:
+            os.close(fd)
+
+    def save_plan(self, plan, audit, previous):
+        path = self._path(plan["session_id"])
+        with self._lock, pin_directory(self.root) as root, self._plan_writer(
+            root, path.name
+        ) as info:
+            rows, end = self._read(path, directory=root, expected=info)
+            if _metadata(rows)["workspace"] != plan["workspace_path"]:
+                raise ValueError("计划工作区与会话不一致。")
+            current = next(
+                (
+                    r["plan"]
+                    for r in reversed(rows)
+                    if r["type"] == "plan" and r["plan_id"] == plan["plan_id"]
+                ),
+                None,
+            )
+            if (
+                (current["state"], current["revision"]) if current else None
+            ) != previous:
+                raise ValueError("计划状态或修订号已变化，请刷新。")
+            self._append(
+                path,
+                end,
+                "plan",
+                plan=plan,
+                writer_id=self._writer_id,
+                directory=root,
+                expected=info,
+                **audit,
+            )
+
+    def plan(self, session_id, plan_id):
+        path = self._path(session_id)
+        identifier = _uuid(plan_id)
+        with self._lock, pin_directory(self.root) as root:
+            rows, _ = self._read(path, directory=root)
+        for record in reversed(rows):
+            if record["type"] == "plan" and record["plan"]["plan_id"] == identifier:
+                return self._visible_plan(record)
+        raise KeyError("计划不存在。")
+
+    def _visible_plan(self, row):
+        plan = row["plan"]
+        if row.get("writer_id") != self._writer_id and plan["state"] in {
+            "drafting",
+            "executing",
+            "reviewing",
+        }:
+            return {
+                **plan,
+                "state": "failed",
+                "error": "网关进程已结束，此次操作中断。",
+            }
+        return plan
+
+    def _detail(self, rows):
         return {
             **_metadata(rows),
             "turns": _turns(rows),
+            **(
+                {
+                    "plans": list(
+                        {
+                            r["plan_id"]: self._visible_plan(r)
+                            for r in rows
+                            if r["type"] == "plan"
+                        }.values()
+                    )
+                }
+                if any(r["type"] == "plan" for r in rows)
+                else {}
+            ),
             "estimated_context_tokens": estimate_context_tokens(_history(rows)),
         }
 
@@ -998,7 +1138,9 @@ class AgentSessionStore:
 
         turn_id = _uuid(turn_id)
         journal = self._path(session_id)
-        with self.turn(session_id), pin_directory(self.root) as root:
+        with self._checkpoint_turn(session_id, turn_id), pin_directory(
+            self.root
+        ) as root:
             with self._lock:
                 try:
                     revision = root.stat(journal.name)
@@ -1035,6 +1177,19 @@ class AgentSessionStore:
                         expected=revision,
                         turn_id=turn_id,
                         undo_ids=identifiers,
+                        **{
+                            key: records[0][key]
+                            for key in (
+                                "stage",
+                                "role",
+                                "model",
+                                "task_id",
+                                "plan_id",
+                                "revision",
+                                "parent_task_id",
+                            )
+                            if key in records[0]
+                        },
                     )
 
             files = rollback_checkpoint(Path(workspace), records, commit)

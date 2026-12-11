@@ -347,6 +347,7 @@ class _TurnClock:
     deadline: float
     file_operations: int = 0
     turn_id: str | None = None
+    change_observer: object = None
 
     def remaining(self):
         return max(0, self.deadline - anyio.current_time())
@@ -530,11 +531,17 @@ async def _file_frames(
                     "diff": proposal["diff"],
                     "undone": False,
                 }
+                return undo_id
 
             return pi_edits.decide(
                 identifier,
                 session,
                 approve,
+                **(
+                    {"on_change": clock.change_observer}
+                    if clock.change_observer
+                    else {}
+                ),
                 checkpoint=(
                     record
                     if store is not None and clock.turn_id and name != "delete"
@@ -1063,10 +1070,26 @@ async def _synthesize_final_answer(
     yield "data: [DONE]\n\n"
 
 
-async def _events(request, gateway, key, workspace, store, image_input):
+async def _events(
+    request,
+    gateway,
+    key,
+    workspace,
+    store,
+    image_input,
+    *,
+    instruction=None,
+    change_observer=None,
+    turn_id=None,
+    stage_ticket=None,
+    prior_history=None,
+    display_prompt=None,
+):
     session = str(request.session_id)
     model, permission = request.model, request.workspace_permission
-    turn_id = str(uuid4()) if workspace is not None and store is not None else None
+    turn_id = turn_id or (
+        str(uuid4()) if workspace is not None and store is not None else None
+    )
     try:
         input_messages = request.input_messages
         latest_input = input_messages[-1]
@@ -1102,8 +1125,12 @@ async def _events(request, gateway, key, workspace, store, image_input):
                 ui = {"model": model}
                 if turn_id:
                     ui["turn_id"] = turn_id
-                if request.read_workflow is not None:
-                    ui["user"] = latest_input.content
+                if display_prompt is not None or request.read_workflow is not None:
+                    ui["user"] = (
+                        display_prompt
+                        if display_prompt is not None
+                        else latest_input.content
+                    )
                 store.append_messages(session, [latest], ui=ui)
                 return saved or [(message, None) for message in legacy[:-1]]
 
@@ -1111,7 +1138,11 @@ async def _events(request, gateway, key, workspace, store, image_input):
             history = project_history(previous, model, image_input=image_input)
         else:
             history = project_history(
-                [(message, None) for message in legacy[:-1]],
+                (
+                    prior_history
+                    if prior_history is not None
+                    else [(message, None) for message in legacy[:-1]]
+                ),
                 model,
                 image_input=image_input,
             )
@@ -1175,10 +1206,15 @@ async def _events(request, gateway, key, workspace, store, image_input):
                     definitions.extend(tool.definition for tool in mcp_tools.values())
         allowed = {tool["function"]["name"] for tool in definitions}
         headers = {"X-Session-Id": session, "X-Pi-Reasoning": "1"}
+        if stage_ticket:
+            headers["X-Prism-Stage-Ticket"] = stage_ticket
         if workspace is not None and permission != "read_only":
             headers["X-Pi-Workspace-Write"] = "1"
         clock = _TurnClock(anyio.current_time() + _active_timeout, turn_id=turn_id)
         usage = _Usage()
+        if instruction:
+            system = (system + "\n\n" if system else "") + instruction
+        clock.change_observer = change_observer
         system_messages = [{"role": "system", "content": system}] if system else []
         base_body = {
             "model": model,

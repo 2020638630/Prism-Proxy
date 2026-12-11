@@ -265,7 +265,9 @@ def _write_bytes(target, replacement, *, create=False):
             temporary.unlink(missing_ok=True)
 
 
-def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
+def decide(
+    identifier, session, approve, *, record_undo=None, checkpoint=None, on_change=None
+):
     with _lock:
         pending = _pending.get(identifier)
         if pending is None or pending[1] != session:
@@ -278,7 +280,7 @@ def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
         if not approve:
             return "rejected"
         if replacement is None:
-            current, snapshot, _ = _delete_snapshot(root, name)
+            current, snapshot, original = _delete_snapshot(root, name)
             if current != target or snapshot != original_hash:
                 raise ValueError("文件在审批前发生了变化，请重新发起删除审批。")
             try:
@@ -287,6 +289,8 @@ def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
                 raise ValueError(
                     "无法将文件移到回收站，请检查系统回收站和文件权限。"
                 ) from error
+            if on_change:
+                on_change(current.relative_to(root).as_posix(), original, None, None)
             return "recycled"
         create = original_hash is None
         current = _target(root, name, create=create, make_parents=make_parents)
@@ -302,7 +306,7 @@ def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
                 )
                 _publish_checkpoint_file(folder, path.name, original, replacement)
                 try:
-                    checkpoint(
+                    undo_id = checkpoint(
                         {
                             "path": path.relative_to(root).as_posix(),
                             "original_b64": (
@@ -316,6 +320,10 @@ def decide(identifier, session, approve, *, record_undo=None, checkpoint=None):
                 except (OSError, ValueError):
                     _publish_checkpoint_file(folder, path.name, replacement, original)
                     raise
+            if on_change:
+                on_change(
+                    path.relative_to(root).as_posix(), original, replacement, undo_id
+                )
             return "applied"
         if record_undo is not None:
             record_undo(

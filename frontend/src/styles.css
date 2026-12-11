@@ -2413,3 +2413,12 @@ html:not([data-theme="dark"]) .preset:not([aria-pressed=true]) { background: var
 .composer-shell textarea.composer-input:enabled { background: transparent; border-color: transparent; box-shadow: none; }
 .composer-shell:focus-within { border-color: var(--accent); }
 .price-table tbody tr:hover { background: var(--ghost-hover-bg); }
+
+.orchestration-controls, .orchestration-card header { display:flex; align-items:center; flex-wrap:wrap; gap:8px; }
+.orchestration-controls { justify-content:center; margin-bottom:6px; }
+.orchestration-controls label { font-size:13px; }
+.orchestration-card { min-width:0; padding:14px; margin-block:10px; overflow-wrap:anywhere; }
+.orchestration-card header { justify-content:space-between; }
+.orchestration-card :is(ol,ul) { padding-inline-start:1.5em; }
+.orchestration-card section { border-top:1px solid var(--data-border); padding-top:10px; }
+.orchestration-card .actions { flex-wrap:wrap; margin-top:8px; }

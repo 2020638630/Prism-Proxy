@@ -136,6 +136,18 @@ async function testConsole() {
     { ...source, session_id: '00000000-0000-4000-8000-000000000003', title: 'Regular ' + '超长标题'.repeat(22) },
     { ...source, session_id: '00000000-0000-4000-8000-000000000004', title: 'Project ' + 'LongTitle'.repeat(10), workspace: 'fixture-project' },
   ].map(item => ({ ...item, model: 'offline/' + 'LongModelName'.repeat(30) }))
+  const planSession = longSessions[1].session_id
+  const planFixture = {plan_id:'00000000-0000-4000-8000-000000000008',session_id:planSession,revision:2,
+    state:'awaiting_approval',steps:['Inspect the fixture'],prompt:'Inspect workspace',require_plan_approval:true,
+    planner_model:'fixture/plan',executor_model:'fixture/execute',reviewer_model:'fixture/review'}
+  let planRuns = 0
+  const automaticId = '00000000-0000-4000-8000-000000000009'
+  const automatic = {...planFixture,plan_id:automaticId,revision:1,require_plan_approval:false}
+  let autoPlanned = false, autoExecuted = false
+  function streamPlan(plan:typeof planFixture) {
+    return new Response('data: '+JSON.stringify({pi_plan:plan})+'\n\ndata: [DONE]\n\n',{headers:{'Content-Type':'text/event-stream'}})
+  }
+  const reviewed = {...planFixture,state:'completed',turn_id:turnId,review:{verdict:'warn',suggestions:['Check the boundary']}}
   let branchCount = 0
   let generated: { session_id?: string; prompt?: string } = {}
   const fixtureResponse = (value: unknown) => Response.json(value)
@@ -187,6 +199,24 @@ async function testConsole() {
       return fixtureResponse({ sessions: [], truncated: false })
     }
     if (path === '/local/pi-workspace') return fixtureResponse({ name: null, path: null })
+    if (path === '/v1/agent/sessions/'+planSession) return fixtureResponse({...longSessions[1],model:'fixture/text',plans:[planRuns?reviewed:planFixture,...(autoExecuted?[{...automatic,state:'completed'}]:[])]})
+    if (path === '/v1/agent/plans') {
+      const body = JSON.parse(String(init?.body))
+      check(!autoPlanned && body.session_id===planSession && body.require_plan_approval===false && body.planner_model==='fixture/text','Auto creation lost the chosen session or roles')
+      autoPlanned = true
+      return streamPlan(automatic)
+    }
+    if (path === '/v1/agent/plans/'+automaticId+'/execute') {
+      const body = JSON.parse(String(init?.body))
+      check(autoPlanned && !autoExecuted && body.revision===1,'Auto execution did not use the ready revision')
+      autoExecuted=true
+      return streamPlan({...automatic,state:'completed'})
+    }
+    if (path === '/v1/agent/plans/'+planFixture.plan_id+'/execute') {
+      const body = JSON.parse(String(init?.body))
+      check(body.session_id===planSession && body.revision===2 && ++planRuns===1,'Approved an incorrect or repeated plan revision')
+      return new Response('data: '+JSON.stringify({pi_plan:reviewed})+'\n\ndata: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
+    }
     if (path === '/v1/agent/sessions/archived') return fixtureResponse({ sessions: [] })
     if (path === '/v1/agent/sessions') return fixtureResponse({ sessions: [...(branchCount ? [branch, source] : [source]), ...longSessions] })
     if (path === '/v1/agent/sessions/' + sourceId + '/turns/' + turnId + '/rollback') {
@@ -431,6 +461,28 @@ async function testConsole() {
       if (innerWidth === 1447) check(bounds.every(box => box.height > 0 && box.top >= 0 && box.bottom <= 802), 'Studio controls below first fold ' + JSON.stringify(measurements))
     })
     document.body.dataset.studioBounds = JSON.stringify(measurements)
+    sessionStorage.setItem('prism.pi-session',planSession)
+    await click(()=>button('AI 对话'),'Chat navigation missing')
+    const card = await waitFor(()=>rootNode.querySelector<HTMLElement>('[aria-label="计划卡"]'),'Pending plan was not restored')
+    await click(()=>button('多模型编排'),'Workspace orchestration mode missing')
+    await click(()=>button('角色配置'),'Role settings missing')
+    check(document.querySelector('[role=dialog] [aria-label="执行模型"]'),'Executor selector missing')
+    await click(()=>document.querySelector('[role=dialog] [aria-label="关闭"]'),'Role settings close missing')
+    await inThreeThemes(()=>{
+      check(card.textContent?.includes('修订 2') && card.textContent.includes('Inspect the fixture'),'Plan content missing')
+      check(card.scrollWidth<=card.clientWidth,'Plan card overflowed')
+    })
+    await click(()=>button('批准执行'),'Plan approval missing')
+    const review = await waitFor(()=>card.querySelector<HTMLElement>('[aria-label="复核卡"]'),'Review card missing')
+    await inThreeThemes(()=>{
+      check(review.textContent?.includes('warn') && review.textContent.includes('Check the boundary') && review.textContent.includes('外部文件副作用可能未纳入'),'Review scope or verdict missing')
+      check(review.scrollWidth<=review.clientWidth && planRuns===1,'Review overflow or duplicated execution')
+    })
+    await click(()=>rootNode.querySelector<HTMLInputElement>('.orchestration-controls input:not(:disabled)'),'Auto-plan toggle unavailable')
+    const composer = rootNode.querySelector<HTMLTextAreaElement>('.composer-input')!
+    fill(composer,'Plan an offline task')
+    await click(()=>rootNode.querySelector('button[aria-label="发送"]:not(:disabled)'),'Automatic task send unavailable')
+    await waitFor(()=>autoExecuted && rootNode.querySelectorAll('[aria-label="计划卡"]').length===2,'Automatic approval did not open its second request')
   } finally {
     root.unmount()
     rootNode.remove()

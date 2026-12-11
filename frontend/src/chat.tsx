@@ -14,6 +14,8 @@ import {
 } from './pi-workspace-controls'
 import { DiffBlock, fileDiff, GlassSelect, hunkHeader, Notice, SegmentedTabs, Sheet, usePopoverDismiss } from './ui'
 
+import { PlanCard, RoleControls, type Plan, type Roles, type Decision } from './orchestrator'
+
 type ToolRun = { name: string; status: string; path?: string; reason?: string; preview?: string; command?: string; call_id?: string; elapsed_ms?: number }
 type Turn = { user: string; user_at?: number; turn_id?: string; changes?: CheckpointChange[]; reply: string; reply_at?: number; model: string; tools?: ToolRun[]; attachments?: ChatAttachment[]; edits?: EditProposal[]; edit_results?: EditResult[]; auto_edits?: AutoEdit[]; thinking?: string }
 type ChatMode = 'chat' | 'pi' | 'workspace'
@@ -36,9 +38,9 @@ function readMcpSelection(): Record<string, string[]> {
   } catch { /* An unavailable or malformed tab cache leaves MCP at its default. */ }
   return {}
 }
-type AgentSession = AgentSessionSummary & { turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
+type AgentSession = AgentSessionSummary & { plans?: Plan[]; turns: Turn[]; estimated_context_tokens: number; last_prompt_tokens: number }
 type AgentUsage = { prompt_tokens?: number; estimated_context_tokens?: number }
-type AgentFrame = { pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; elapsed_ms?: number; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_checkpoint?: CheckpointChange; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
+type AgentFrame = { stage?: 'plan' | 'execute' | 'review'; model?: string; pi_plan?: Plan; pi_tool?: string; status?: string; path?: string; reason?: string; preview?: string; output?: string; command?: string; call_id?: string; elapsed_ms?: number; pi_edit?: EditProposal; pi_edit_result?: EditResult; pi_auto_edit?: AutoEdit; pi_checkpoint?: CheckpointChange; pi_thinking?: string; pi_usage?: AgentUsage; pi_notice?: string }
 
 const agentSessionKey = 'prism.pi-session'
 const effortLabels: Record<string, string> = { low: '低', medium: '中', high: '高', max: '最高' }
@@ -248,6 +250,7 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
   let fullText = ''
   let finished = false
   let resolvedEdit = false
+  let hasPlan = false
   try {
     while (true) {
       const { value, done } = await reader.read()
@@ -259,11 +262,13 @@ async function streamReply(path: string, input: unknown, key: string, signal: Ab
         const data = event.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trimStart()).join('\n')
         if (!data) continue
         if (data === '[DONE]') {
+          if (hasPlan && !fullText) return ''
           if (!fullText && resolvedEdit) return '文件操作已处理。'
           if (!fullText) throw new Error('模型没有返回文本。')
           return fullText
         }
         const frame = JSON.parse(data)
+        if (frame.pi_plan) { hasPlan = true; onAgentFrame(frame) }
         if (frame.error) throw new Error(frame.error.message || '模型生成失败。')
         if (frame.pi_edit_result || frame.pi_auto_edit) resolvedEdit = true
         if (frame.pi_tool || frame.pi_edit || frame.pi_edit_result || frame.pi_auto_edit || frame.pi_checkpoint || frame.pi_thinking || frame.pi_usage || frame.pi_notice) onAgentFrame(frame)
@@ -289,6 +294,11 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
 }) {
   const [inventory, setInventory] = useState<Inventory>()
   const [model, setModel] = useState('')
+  const [multi,setMulti] = useState(false)
+  const [approval,setApproval] = useState(true)
+  const [roles,setRoles] = useState<Roles>({planner_model:'',executor_model:'',reviewer_model:''})
+  const [plans,setPlans] = useState<Plan[]>([])
+  const liveUndone = useRef(new Set<string>())
   const [mode, setMode] = useState<ChatMode>('pi')
   const [effort, setEffort] = useState('')
   const [workspaces, setWorkspaces] = useState(savedWorkspaces)
@@ -350,6 +360,8 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   const dock = useRef<HTMLFormElement>(null)
   const pinned = useRef(true)
   const platforms = inventory ? modelPlatforms(inventory) : []
+  const roleOptions = platforms.flatMap(group => group.models.map(item=>({value:item.id,label:item.label})))
+  const selectedRoles = {...roles, planner_model:roles.planner_model || model, executor_model:roles.executor_model || model}
   const efforts = inventory?.reasoning_efforts?.[model] ?? []
   const reasoning_effort = efforts.includes(effort) ? effort : undefined
   const canSend = platforms.some(platform => platform.models.some(item => item.id === model)) &&
@@ -462,6 +474,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       setWorkspaces(previous => previous.some(item => normalizeWorkspacePath(item.path) === keyNorm) ? previous :
         [...previous, { name: path.split(/[\\/]/).filter(Boolean).at(-1) || path, path }])
     }
+    setPlans(session.plans ?? [])
     setTurns(session.turns)
     setEditOutcomes(Object.fromEntries(session.turns.flatMap(turn => (turn.edit_results ?? []).map(result => [result.id, result]))))
     setContextTokens(session.estimated_context_tokens)
@@ -471,6 +484,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   }
 
   function resetConversation(nextMode?: ChatMode) {
+    setPlans([])
     restoreSessionId.current = null
     const id = crypto.randomUUID()
     setTurns([]); setDraft(''); setAttachments([]); setError(''); setFailedTools([]); setEditOutcomes({})
@@ -768,12 +782,15 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   }
 
   async function sendTurn(originalDraft: string, outgoingAttachments: ChatAttachment[],
-    target = { id: sessionId, previous: turns }) {
+    target = { id: sessionId, previous: turns }, decision?: {plan:Plan; action:Decision; feedback?:string}) {
     if (controller.current || readingAttachments.current) return
+    const orchestrated = mode === 'workspace' && (multi || Boolean(decision))
+    if (orchestrated && outgoingAttachments.some(f=>f.kind==='image')) { setError('编排任务支持文本附件。图片可在单模型模式中使用。'); return }
+    if (orchestrated && !decision && Object.values(selectedRoles).some(id=>id && !roleOptions.some(o=>o.value===id))) { setError('角色预设包含当前不可用的模型，请重新选择。'); return }
     const active = new AbortController()
     controller.current = active
     const user = originalDraft || '请查看附件。'
-    setDraft('')
+    if (!decision) setDraft('')
     setError('')
     setFailedTools([])
     setSessionNotice('')
@@ -802,13 +819,15 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
     const tools: ToolRun[] = []
     const edits: EditProposal[] = []
     const autoEdits: AutoEdit[] = []
+    liveUndone.current.clear()
     const checkpoints: CheckpointChange[] = []
     const startedAt = Date.now() / 1000
     let thinking = ''
     let partial = ''
 
+    let activeModel = model
     function snapshot(reply: string, replyAt?: number): Turn {
-      return { user, user_at: startedAt, reply, reply_at: replyAt, model, attachments: outgoingAttachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], turn_id: checkpoints[0]?.turn_id, changes: [...checkpoints], thinking }
+      return { user, user_at: startedAt, reply, reply_at: replyAt, model: activeModel, attachments: outgoingAttachments, tools: [...tools], edits: [...edits], auto_edits: [...autoEdits], turn_id: checkpoints[0]?.turn_id, changes: checkpoints.map(c=>liveUndone.current.has(c.undo_id)?{...c,undone:true}:c), thinking }
     }
     function update() {
       if (controller.current === active) setPendingTurn(snapshot(partial))
@@ -826,10 +845,21 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       } : { model, messages: [...messages, userMessage(user, outgoingAttachments)], reasoning_effort, stream: true }
       if (mode !== 'chat') sessionStorage.setItem(agentSessionKey, target.id)
       const signal = mode !== 'chat' ? active.signal : AbortSignal.any([active.signal, AbortSignal.timeout(360000)])
-      const reply = await streamReply(path, input, key, signal,
+      const acceptPlan = (plan:Plan) => setPlans(items=>[...items.filter(p=>p.plan_id!==plan.plan_id),plan])
+      const actionPath = (p:Plan,a:Decision) => '/v1/agent/plans/'+encodeURIComponent(p.plan_id)+'/'+a
+      const actionBody = (p:Plan) => ({session_id:target.id, revision:p.revision})
+      let latestPlan:Plan | undefined
+      if (decision?.action==='cancel') {
+        const cancelled = await api<Plan>(actionPath(decision.plan,'cancel'),{method:'POST',headers:chatHeaders(key),body:JSON.stringify(actionBody(decision.plan)),signal})
+        if (controller.current===active) acceptPlan(cancelled)
+        return
+      }
+      const run = (endpoint:string,body:unknown) => streamReply(endpoint, body, key, signal,
         reply => { partial = reply; update() },
         frame => {
           if (controller.current !== active) return
+          if (frame.stage && frame.model) activeModel = frame.model
+          if (frame.pi_plan) { latestPlan=frame.pi_plan; acceptPlan(frame.pi_plan) }
           if (frame.pi_tool) {
             const tool = { name: frame.pi_tool, status: frame.status ?? 'running', path: frame.path, reason: frame.reason, preview: frame.preview ?? frame.output, command: frame.command, call_id: frame.call_id, elapsed_ms: frame.elapsed_ms }
             const previous = tool.call_id ? tools.findIndex(item => item.call_id === tool.call_id) : -1
@@ -846,26 +876,44 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
           update()
         },
       )
+      let reply:string
+      if (decision) {
+        reply = await run(actionPath(decision.plan,decision.action),{...actionBody(decision.plan),...(decision.feedback?{feedback:decision.feedback}:{})})
+      } else if (orchestrated) {
+        reply = await run('/v1/agent/plans',{...selectedRoles,reviewer_model:selectedRoles.reviewer_model||null,session_id:target.id,
+          prompt:current.text,workspace_path:workspace,workspace_permission:workspacePermission,enabled_mcp_servers:mcpSelection[target.id]??[],
+          require_plan_approval:approval,reasoning_effort})
+      } else reply = await run(path,input)
+      if (latestPlan?.state==='awaiting_approval' && !latestPlan.require_plan_approval && !active.signal.aborted)
+        reply = await run(actionPath(latestPlan,'execute'),actionBody(latestPlan))
       if (controller.current === active) {
         rememberModel(model)
         setTurns(previous => [...previous, snapshot(reply, Date.now() / 1000)])
-        setAttachments([])
+        if (!decision) setAttachments([])
         if (mode !== 'chat') {
           setSavedSessionId(target.id)
           const saved = await api<AgentSession>(`/v1/agent/sessions/${target.id}`, {
             headers: chatHeaders(key),
           }).catch(() => undefined)
-          if (saved && controller.current === active) setTurns(saved.turns)
+          if (saved && controller.current === active) { setTurns(saved.turns); setPlans(saved.plans ?? []) }
           void refreshSessions()
         }
       }
     } catch (reason) {
       if (controller.current === active) {
-        setDraft(originalDraft)
-        setAttachments(outgoingAttachments)
+        if (!decision) {
+          setDraft(originalDraft)
+          setAttachments(outgoingAttachments)
+        }
+        if (orchestrated && !active.signal.aborted) {
+          const saved = await api<AgentSession>('/v1/agent/sessions/'+target.id,{headers:chatHeaders(key)}).catch(()=>undefined)
+          if (saved && controller.current===active) {
+            setPlans(saved.plans??[]); setTurns(saved.turns); setSavedSessionId(target.id)
+          }
+        }
         setFailedTools(tools)
         setError(active.signal.aborted ? '已停止生成，原消息已放回输入框。' : reason instanceof APIError ? reason : message(reason))
-        if (edits.length || autoEdits.length || partial) setTurns(previous => [...previous, snapshot(partial || '回合已中断。')])
+        if (!orchestrated && (edits.length || autoEdits.length || partial)) setTurns(previous => [...previous, snapshot(partial || '回合已中断。')])
         if (mode !== 'chat') void refreshSessions()
       }
     } finally {
@@ -959,8 +1007,9 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
   }
 
   const disabled = Boolean(pendingTurn) || sessionBusy || loadingAttachments
-  const emptyConversation = turns.length === 0 && !pendingTurn
-  const selectedCheckpoint = turns.find(turn => turn.turn_id && turn.turn_id === checkpointId)
+  const emptyConversation = turns.length === 0 && !pendingTurn && !plans.length
+  const liveCheckpoint = pendingTurn?.turn_id && plans.some(p=>p.turn_id===pendingTurn.turn_id && p.state==='executing') ? pendingTurn.turn_id : undefined
+  const selectedCheckpoint = checkpointId && checkpointId===liveCheckpoint ? pendingTurn : turns.find(turn => turn.turn_id && turn.turn_id === checkpointId)
   const drawerProposalId = drawer?.proposalId
   const drawerResult = drawerProposalId ? editOutcomes[drawerProposalId] : undefined
   const drawerPending = Boolean(drawerProposalId && !drawerResult && pendingTurn?.edits?.some(edit => edit.id === drawerProposalId))
@@ -1213,11 +1262,11 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
 
                 <TurnChangeSummary changes={turn.changes} proposals={turn.edits} outcomes={editOutcomes}
                   active={turn === pendingTurn}
-                  onReview={turn.turn_id && turn.changes?.length && !pendingTurn ? () => {
+                  onReview={turn.turn_id && turn.changes?.length && (!pendingTurn || turn.turn_id===liveCheckpoint) ? () => {
                     setDrawer(undefined); setCheckpointPath(undefined); setCheckpointId(turn.turn_id)
                   } : undefined}
                   onFile={(path, checkpoint, proposal) => {
-                    if (checkpoint && turn.turn_id && turn !== pendingTurn) {
+                    if (checkpoint && turn.turn_id && (turn !== pendingTurn || turn.turn_id===liveCheckpoint)) {
                       setDrawer(undefined); setCheckpointPath(path); setCheckpointId(turn.turn_id)
                     } else {
                       const content = checkpoint ? turn.changes?.filter(change => change.path === path).map(change => change.diff).join('\\n') : proposal?.diff
@@ -1238,6 +1287,9 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
               <Download size={14} aria-hidden="true" />导出 Markdown
             </button>
           </div>}
+          {mode === 'workspace' && plans.filter(p=>p.session_id===sessionId).map(plan=><PlanCard key={plan.plan_id+'-'+plan.revision} plan={plan} disabled={disabled}
+            act={(action,feedback)=>void sendTurn(plan.prompt,[],{id:plan.session_id,previous:turns},{plan,action,feedback})}
+            inspect={turns.some(t=>t.turn_id===plan.turn_id && t.changes?.length)?()=>{setCheckpointPath(undefined);setCheckpointId(plan.turn_id)}:undefined}/>)}
           {sessionNotice && <Notice tone="good">{sessionNotice}</Notice>}
           {error && <Notice>{typeof error === 'string' ? error : error.message}
             {error instanceof APIError && error.status === 401 && <> · <GatewayKeyLink onNavigate={onNavigate} /></>}
@@ -1246,6 +1298,7 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
       </div>
 
       <form className={'composer-dock' + (paramsOpen || modelOpen ? ' has-popup' : '')} ref={dock} onSubmit={event => { event.preventDefault(); void send() }}>
+        {mode==='workspace' && <RoleControls multi={multi} setMulti={setMulti} approval={approval} setApproval={setApproval} roles={selectedRoles} update={setRoles} options={roleOptions} disabled={disabled}/>}
         <div className="composer-modes">
           <SegmentedTabs ariaLabel="运行模式" options={modeOptions} value={mode}
             onChange={next => requestConversation(next)} disabled={disabled} compact />
@@ -1505,9 +1558,13 @@ export function Chat({ railOpen = true, onToggleRail, onNavigate }: {
 
     {selectedCheckpoint?.turn_id && selectedCheckpoint.changes && (
       <CheckpointReview changes={selectedCheckpoint.changes} turnId={selectedCheckpoint.turn_id} focusPath={checkpointPath}
-        sessionId={sessionId} gatewayKey={key} active={Boolean(pendingTurn) || sessionBusy}
+        sessionId={sessionId} gatewayKey={key} active={Boolean(pendingTurn && selectedCheckpoint.turn_id!==liveCheckpoint) || sessionBusy}
         onClose={() => setCheckpointId(undefined)} onRollback={ids => {
           const applied = new Set(ids)
+          if (checkpointId===liveCheckpoint) {
+            ids.forEach(id=>liveUndone.current.add(id))
+            setPendingTurn(previous=>previous && {...previous, changes:previous.changes?.map(c=>applied.has(c.undo_id)?{...c,undone:true}:c)})
+          }
           setTurns(previous => previous.map(turn => turn.turn_id === selectedCheckpoint.turn_id
             ? { ...turn, changes: turn.changes?.map(change => applied.has(change.undo_id) ? { ...change, undone: true } : change) }
             : turn))

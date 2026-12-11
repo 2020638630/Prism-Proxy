@@ -156,3 +156,19 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 - `GET /v1/agent/sessions/search?q=...` 搜索活跃会话的标题、工作区路径和用户/助手消息。关键词长度为 1–120 字符。每次至多枚举 1,024 个目录项，按文件更新时间优先读取其中至多 80 份日志，每份最多读取前 512 KiB 加 1 字节用于判断截断。返回最多 20 条 `sessions`（含 `match_source` 与 `snippet`）和 `truncated`。归档与工具输出不参与搜索。
 
 上述接口仅供本机同源控制台使用。配置了网关 Key 时需要当前 Bearer 凭据。
+
+## 工作区多模型编排
+
+计划接口使用本机同源管理鉴权。写请求需携带同源 Origin，设置了网关 Key 时需当前 Bearer 凭据。
+
+| 接口 | 输入与结果 |
+| --- | --- |
+| POST /v1/agent/plans | 提交 session_id、workspace_path、prompt、planner_model、executor_model。可选 reviewer_model、workspace_permission（默认 read_only）、enabled_mcp_servers（默认空）、reasoning_effort、require_plan_approval（默认 true）。返回规划 SSE。 |
+| GET /v1/agent/plans/{plan_id}?session_id={session_id} | 读取指定会话内的计划。会话详情的可选 plans 数组按计划返回最新快照。 |
+| POST /v1/agent/plans/{plan_id}/execute | 提交 session_id 和 revision，批准并开启新的执行 SSE。执行沿用持久化的模型、工作区、权限和 MCP 选择。 |
+| POST /v1/agent/plans/{plan_id}/revise | 提交 session_id、revision 和 feedback。修订号加一，重新进行只读规划并返回 SSE。 |
+| POST /v1/agent/plans/{plan_id}/cancel | 提交 session_id 和 revision，取消待批准计划并返回 JSON 快照。 |
+
+成功规划产生含 `event: plan_ready` 与 `pi_plan` 的数据帧，然后以 `[DONE]` 结束连接。自动模式的客户端等该请求结束后再提交 execute。审批、修订和取消仅接受相符的待批修订，冲突返回 HTTP 409，计划状态冲突的 error 包含 code（plan_conflict）、state、revision。归档或错误会话中的计划无法执行。
+
+编排数据帧和会话计划日志包含 stage、role、model、task_id、plan_id、revision，创建计划时可传 UUID 格式的 parent_task_id 作为关联标识。task_id 在一次修订内关联三个角色。steps 为有序字符串数组。执行阶段继续使用已有工具审批和 checkpoint 事件，执行结束时的计划快照含 turn_id。触发复核时 review 包含 verdict（pass、warn 或 issue）与 suggestions 字符串数组。模型响应格式错误或网关拒单后，已开始的流返回 error 帧，计划标记 failed。

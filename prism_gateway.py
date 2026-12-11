@@ -72,6 +72,7 @@ from agent_sessions import SESSIONS
 import agent_tools
 from local_paths import is_plain_directory, is_plain_file, pin_directory
 import pi_runtime
+import pi_orchestrator as orchestration
 from proxy_access import (
     GatewaySettings,
     anthropic_error,
@@ -2690,6 +2691,77 @@ async def pi_chat(body: pi_runtime.PiRequest, request: Request):
         return _err(str(exc), 409, "invalid_request_error")
 
 
+def _plan_action(request, body, action="plan", plan_id=None):
+    if rejected := _local_management_access(request):
+        return rejected
+    gateway = _pi_gateway(request)
+    if not gateway:
+        return _err("无法确定本机网关监听端口", 503)
+    try:
+        return orchestration.begin(
+            SESSIONS,
+            body,
+            gateway,
+            GATEWAY_SETTINGS.current_key,
+            _pi_image_input,
+            action=action,
+            plan_id=plan_id,
+        )
+    except orchestration.Conflict as exc:
+        return JSONResponse(
+            {
+                "error": {
+                    "message": str(exc),
+                    "code": "plan_conflict",
+                    "state": exc.state,
+                    "revision": exc.revision,
+                }
+            },
+            status_code=409,
+            headers={"Cache-Control": "no-store"},
+        )
+    except (KeyError, FileNotFoundError):
+        return _err("计划或会话不存在。", 404)
+    except (OSError, ValueError) as exc:
+        return _err(
+            str(exc) if isinstance(exc, ValueError) else "计划存储不可用。", 409
+        )
+
+
+@app.post("/v1/agent/plans")
+def pi_create_plan(body: orchestration.Create, request: Request):
+    return _plan_action(request, body)
+
+
+@app.get("/v1/agent/plans/{plan_id}")
+def pi_get_plan(plan_id: uuid.UUID, session_id: uuid.UUID, request: Request):
+    if rejected := _local_management_access(request):
+        return rejected
+    try:
+        return JSONResponse(
+            SESSIONS.plan(session_id, plan_id), headers={"Cache-Control": "no-store"}
+        )
+    except (KeyError, FileNotFoundError):
+        return _err("计划不存在。", 404)
+    except (OSError, ValueError):
+        return _err("计划不可读取。", 409)
+
+
+@app.post("/v1/agent/plans/{plan_id}/execute")
+def pi_execute_plan(plan_id: uuid.UUID, body: orchestration.Action, request: Request):
+    return _plan_action(request, body, "execute", plan_id)
+
+
+@app.post("/v1/agent/plans/{plan_id}/revise")
+def pi_revise_plan(plan_id: uuid.UUID, body: orchestration.Revision, request: Request):
+    return _plan_action(request, body, "revise", plan_id)
+
+
+@app.post("/v1/agent/plans/{plan_id}/cancel")
+def pi_cancel_plan(plan_id: uuid.UUID, body: orchestration.Action, request: Request):
+    return _plan_action(request, body, "cancel", plan_id)
+
+
 @app.get("/v1/agent/sessions")
 def pi_list_sessions(request: Request):
     if not _can_manage_providers(request):
@@ -4035,6 +4107,7 @@ async def _chat_completions(req: ChatRequest, request: Request, *, anthropic=Fal
         session_source=identity.source,
         session_key=identity.key,
     )
+    observation.orchestration = orchestration.ledger_context(request.headers)
     admitted = False
 
     def begin():

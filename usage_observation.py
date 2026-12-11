@@ -332,6 +332,7 @@ class RequestObservation:
         session_source: str | None = None,
         session_key: str | None = None,
     ):
+        self.orchestration = {}
         self.ledger, self.model, self.stream = ledger, model, stream
         self.request_id = uuid.uuid4().hex
         self.started = time.monotonic()
@@ -431,6 +432,7 @@ class RequestObservation:
         self.done = True
         v = self.snapshot.values
         metadata = {
+            **self.orchestration,
             "schema_version": 1,
             "epoch": PROCESS_EPOCH,
             "request_id": self.request_id,
