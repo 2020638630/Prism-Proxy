@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import anyio
 import pytest
+from agent_events import as_sse
 
 import pi_runtime as runtime
 from agent_sessions import AgentSessionStore
@@ -68,9 +69,9 @@ def run_turn(tmp_path, monkeypatch, responses, *, read_results=()):
             raise response
         yield response
 
-    async def fake_read(workspace_arg, name, args):
+    def fake_read(workspace_arg, file_path):
         assert workspace_arg == workspace
-        assert name == "read" and args == {"file_path": "synthetic.txt"}
+        assert file_path == "synthetic.txt"
         return next(next_result)
 
     original_overview = runtime.agent_tools.workspace_overview
@@ -81,14 +82,16 @@ def run_turn(tmp_path, monkeypatch, responses, *, read_results=()):
         return original_overview(root)
 
     monkeypatch.setattr(runtime, "_completion_frames", fake_completion)
-    monkeypatch.setattr(runtime.agent_tools, "execute_read_tool", fake_read)
+    monkeypatch.setattr(runtime.agent_tools, "_read_lines", fake_read)
     monkeypatch.setattr(runtime.agent_tools, "workspace_overview", overview)
 
     async def consume():
         return [
             line
-            async for line in runtime._events(
-                request, "http://127.0.0.1:4000/v1", "", workspace, store, False
+            async for line in as_sse(
+                runtime.turn_events(
+                    request, "http://127.0.0.1:4000/v1", "", workspace, store, False
+                )
             )
         ]
 

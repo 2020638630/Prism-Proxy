@@ -2,6 +2,8 @@ import hashlib
 import io
 import os
 import re
+import subprocess
+import sys
 import tarfile
 
 import pytest
@@ -45,6 +47,29 @@ def test_entry_assets_match_the_assembled_application(tmp_path):
     app = tmp_path / "app"
     assert bundle.stage_app(source, app) == ["/assets/entry.css", "/assets/entry.js"]
     assert set(p.name for p in app.iterdir()) == {*bundle.APP_FILES, "web"}
+
+    # Exercise transitive imports with no repository on sys.path. Missing
+    # APP_MODULES entries must fail here, before a desktop release is built.
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import sys; sys.path.insert(0,sys.argv[1]); "
+            "import prism_gateway; assert '/v1/agent/chat' in prism_gateway.app.openapi()['paths']",
+            str(app),
+        ],
+        cwd=tmp_path,
+        env={
+            **bundle.clean_environment(),
+            "PRISM_APP_DIR": str(app),
+            "PRISM_DATA_DIR": str(tmp_path / "userdata"),
+            "LOG_TO_FILE": "0",
+        },
+        check=True,
+        timeout=60,
+    )
 
 
 def test_archive_cache_always_verifies_digest(tmp_path, monkeypatch):

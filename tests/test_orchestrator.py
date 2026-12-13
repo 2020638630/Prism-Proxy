@@ -431,3 +431,76 @@ def test_invalid_structured_plan_is_terminal(tmp_path, monkeypatch):
         )
     with store.turn(body.session_id):
         pass
+
+
+@pytest.mark.parametrize(
+    "approve", [True, False, None], ids=["approve", "reject", "disconnect"]
+)
+def test_executor_approval_survives_heartbeats(tmp_path, monkeypatch, approve):
+    store = AgentSessionStore(tmp_path / "sessions")
+    body = create(tmp_path, workspace_permission="ask", reviewer_model=None)
+    monkeypatch.setattr(pi_runtime, "_approval_heartbeat", 0.01)
+    requests = []
+    _gateway(
+        monkeypatch,
+        iter(
+            [
+                answer('{"steps":["create sample"]}'),
+                _call(
+                    "write", "first", {"file_path": "sample.txt", "content": "sample"}
+                ),
+                answer("Finished."),
+            ]
+        ),
+        requests,
+    )
+    plan = run(store, body)[-1]["pi_plan"]
+    action = orch.Action(session_id=body.session_id, revision=1)
+    response = begin(store, action, "execute", plan["plan_id"])
+    session = str(body.session_id)
+
+    async def wait_and_decide():
+        count = 0
+        proposal = None
+        events = []
+        try:
+            with anyio.fail_after(5):
+                async with anyio.create_task_group() as tasks:
+                    async for frame in response.body_iterator:
+                        if frame.startswith(":"):
+                            assert frame == ": waiting for approval\n\n"
+                            assert not (tmp_path / "sample.txt").exists()
+                            count += 1
+                            if count == 2:
+                                if approve is None:
+                                    await response.body_iterator.aclose()
+                                    break
+                                tasks.start_soon(
+                                    pi_runtime.decide_change,
+                                    proposal["id"],
+                                    session,
+                                    approve,
+                                )
+                        elif frame.startswith("data: {"):
+                            event = json.loads(frame[6:])
+                            assert "error" not in event, event.get("error")
+                            if "pi_edit" in event:
+                                proposal = event["pi_edit"]
+                            events.append(event)
+        finally:
+            response.release()
+        assert count >= 2
+        assert proposal["id"] not in pi_runtime._active_approvals
+        if approve is None:
+            with pytest.raises(ValueError):
+                await pi_runtime.decide_change(proposal["id"], session, True)
+            return
+        assert events[-1]["pi_plan"]["state"] == "completed"
+        assert len([e for e in events if "pi_edit_result" in e]) == 1
+
+    anyio.run(wait_and_decide)
+    assert (tmp_path / "sample.txt").exists() == bool(approve)
+    assert len(requests) == (2 if approve is None else 3)
+    with store.turn(session):
+        expected = "failed" if approve is None else "completed"
+        assert store.plan(session, plan["plan_id"])["state"] == expected

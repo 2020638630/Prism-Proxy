@@ -24,6 +24,32 @@ _CALL = 20
 _MAX_WIRE = 64 * 1024
 _MAX_ARGS = 16 * 1024
 _MAX_TOOLS = 32
+_MAX_LIST_PAGES = 4
+_MAX_SCHEMA_DEPTH = 16
+_MAX_SCHEMA_NODES = 1024
+_SCHEMA_TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
+_SCHEMA_MAPS = {
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+}
+_SCHEMA_LISTS = {"allOf", "anyOf", "oneOf", "prefixItems"}
+_SCHEMA_SINGLES = {
+    "items",
+    "additionalItems",
+    "contains",
+    "additionalProperties",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "not",
+    "if",
+    "then",
+    "else",
+    "contentSchema",
+}
 _VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 _NAME = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 _PATH_KEY = re.compile(
@@ -470,7 +496,10 @@ class _Rpc:
                 break
             raw = bytes(self.pending[:newline])
             del self.pending[: newline + 1]
-            message = json.loads(raw.decode("utf-8"))
+            try:
+                message = json.loads(raw.decode("utf-8"))
+            except RecursionError as exc:
+                raise ValueError("MCP 消息嵌套过深。") from exc
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
                 raise ValueError("MCP 服务返回无效消息。")
             if "method" in message:
@@ -498,7 +527,93 @@ async def discover(value, workspace):
     return await _discover(_settings(value), workspace)
 
 
+def _unique_strings(values: object) -> bool:
+    return (
+        isinstance(values, list)
+        and all(isinstance(value, str) for value in values)
+        and len(set(values)) == len(values)
+    )
+
+
+def _schema_children(node: dict):
+    # Only schema-bearing keywords introduce subschemas. Never interpret
+    # property names, defaults, examples or enum values as schema keywords.
+    for keyword, value in node.items():
+        if keyword == "type":
+            types = [value] if isinstance(value, str) else value
+            if (
+                not types
+                or not _unique_strings(types)
+                or not _SCHEMA_TYPES.issuperset(types)
+            ):
+                raise ValueError("MCP 工具参数类型无效。")
+        elif keyword == "required":
+            if not _unique_strings(value):
+                raise ValueError("MCP 工具必填字段无效。")
+        elif keyword in _SCHEMA_MAPS:
+            if not isinstance(value, dict):
+                raise ValueError("MCP 工具参数定义映射无效。")
+            yield from value.values()
+        elif keyword in _SCHEMA_LISTS:
+            if not isinstance(value, list) or not value:
+                raise ValueError("MCP 工具参数定义列表无效。")
+            yield from value
+        elif keyword in _SCHEMA_SINGLES:
+            yield value
+
+
+def _validate_input_schema(schema: dict) -> None:
+    """Bound structural validation per tool; never resolve references or fetch URLs."""
+    pending = [(schema, 0)]
+    nodes = 1
+    while pending:
+        node, depth = pending.pop()
+        if isinstance(node, bool):
+            continue
+        if not isinstance(node, dict):
+            raise ValueError("MCP 工具参数子定义无效。")
+        for child in _schema_children(node):
+            nodes += 1
+            if depth >= _MAX_SCHEMA_DEPTH or nodes > _MAX_SCHEMA_NODES:
+                raise ValueError("MCP 工具参数定义超出嵌套深度或节点上限。")
+            pending.append((child, depth + 1))
+
+
+def _listed_tool(server: Server, item: object) -> tuple[str, Tool]:
+    """Validate the MCP fields we expose before converting to a function tool."""
+    if not isinstance(item, dict):
+        raise ValueError("MCP 工具条目无效。")
+    name = item.get("name")
+    if not isinstance(name, str) or not _NAME.fullmatch(name):
+        raise ValueError("MCP 工具名称无效。")
+    key = f"mcp_{server.name}_{name}".replace(".", "_").replace("-", "_")
+    if len(key) > 64:
+        raise ValueError("MCP 工具完整名称过长。")
+    description = item.get("description", name)
+    if not isinstance(description, str):
+        raise ValueError("MCP 工具描述无效。")
+    schema = item.get("inputSchema")
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise ValueError("MCP 工具参数须为对象定义。")
+    _validate_input_schema(schema)
+    return key, Tool(
+        server,
+        name,
+        {
+            "type": "function",
+            "function": {
+                "name": key,
+                "description": "Local MCP, requires approval. Use workspace-relative paths. "
+                + (description or name)[:500],
+                "parameters": schema,
+            },
+        },
+    )
+
+
 async def _discover(servers, workspace, *, probe_identity=None):
+    # One batch spans every page of every selected server. A truncated list
+    # could hide a normalized name collision, even after exactly 32 tools.
     catalog = {}
     for server in servers:
         with anyio.fail_after(_STARTUP):
@@ -506,45 +621,29 @@ async def _discover(servers, workspace, *, probe_identity=None):
                 server, workspace, probe_identity=probe_identity
             ) as rpc:
                 cursor = None
-                for _ in range(4):
+                seen = set()
+                for _ in range(_MAX_LIST_PAGES):
                     page = await rpc.request(
                         "tools/list", {"cursor": cursor} if cursor else {}
                     )
-                    for item in page.get("tools", []):
-                        if not isinstance(item, dict):
-                            continue
-                        name, schema = item.get("name"), item.get("inputSchema")
-                        if (
-                            not isinstance(name, str)
-                            or not _NAME.fullmatch(name)
-                            or not isinstance(schema, dict)
-                            or schema.get("type") != "object"
-                        ):
-                            continue
-                        key = f"mcp_{server.name}_{name}".replace(".", "_").replace(
-                            "-", "_"
-                        )
-                        if len(key) > 64 or key in catalog:
-                            continue
-                        description = str(item.get("description") or name)[:500]
-                        catalog[key] = Tool(
-                            server,
-                            name,
-                            {
-                                "type": "function",
-                                "function": {
-                                    "name": key,
-                                    "description": "Local MCP, requires approval. Use workspace-relative paths. "
-                                    + description,
-                                    "parameters": schema,
-                                },
-                            },
-                        )
-                        if len(catalog) >= _MAX_TOOLS:
-                            return catalog
-                    cursor = page.get("nextCursor")
-                    if not isinstance(cursor, str) or not cursor:
+                    items = page.get("tools")
+                    if not isinstance(items, list):
+                        raise ValueError("MCP 工具列表无效。")
+                    if len(catalog) + len(items) > _MAX_TOOLS:
+                        raise ValueError("MCP 工具数量超过上限。")
+                    for item in items:
+                        key, tool = _listed_tool(server, item)
+                        if key in catalog:
+                            raise ValueError("MCP 工具名称规范化后冲突。")
+                        catalog[key] = tool
+                    if "nextCursor" not in page:
                         break
+                    cursor = page["nextCursor"]
+                    if not isinstance(cursor, str) or not cursor or cursor in seen:
+                        raise ValueError("MCP 工具列表分页标记无效。")
+                    seen.add(cursor)
+                else:
+                    raise ValueError("MCP 工具列表分页超过上限。")
     return catalog
 
 

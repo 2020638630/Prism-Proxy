@@ -13,6 +13,7 @@ import anyio
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 import pi_runtime as pi
+from agent_events import PiResponse, Signal
 from agent_sessions import stage_audit
 
 ModelID = Annotated[str, Field(min_length=1, max_length=512)]
@@ -191,7 +192,7 @@ async def stage_events(
         reasoning_effort=plan["reasoning_effort"],
     )
     ticket = uuid4().hex
-    frames = pi._events(
+    frames = pi.turn_events(
         request,
         gateway,
         key,
@@ -221,14 +222,16 @@ async def stage_events(
         while True:
             token = stage_audit.set(meta)
             try:
-                frame = await anext(frames, None)
+                data = await anext(frames, None)
             finally:
                 stage_audit.reset(token)
-            if frame is None:
+            if data is None:
                 raise ValueError("角色响应提前结束。")
-            if frame.strip() == "data: [DONE]":
+            if data is Signal.APPROVAL_HEARTBEAT:
+                yield data
+                continue
+            if data is Signal.DONE:
                 return
-            data = json.loads(frame.removeprefix("data: "))
             if "error" in data:
                 raise ValueError(data["error"]["message"])
             if stage != "execute" and "choices" in data:
@@ -240,7 +243,7 @@ async def stage_events(
             if data.get("pi_tool"):
                 result.clear()
                 output_chars = 0
-            yield pi._frame({**data, **meta})
+            yield {**data, **meta}
     finally:
         token = stage_audit.set(meta)
         try:
@@ -348,7 +351,7 @@ def begin(store, body, gateway, key, image_input, *, action="plan", plan_id=None
         nonlocal stage
         changes = Changes()
         try:
-            yield pi._frame({**metadata(plan, stage), "pi_plan": plan})
+            yield {**metadata(plan, stage), "pi_plan": plan}
             result = []
             prompt = plan["prompt"]
             if stage == "execute":
@@ -398,7 +401,7 @@ def begin(store, body, gateway, key, image_input, *, action="plan", plan_id=None
                     if patches:
                         stage = "review"
                         await save("reviewing")
-                        yield pi._frame({**metadata(plan, stage), "pi_plan": plan})
+                        yield {**metadata(plan, stage), "pi_plan": plan}
                         result = []
                         async with aclosing(
                             stage_events(
@@ -419,33 +422,27 @@ def begin(store, body, gateway, key, image_input, *, action="plan", plan_id=None
                         plan["review"] = payload("".join(result), Review)
                 await save("completed")
             release()
-            yield pi._frame(
-                {
-                    **metadata(plan, stage),
-                    "pi_plan": plan,
-                    "event": "plan_ready" if stage == "plan" else "plan_completed",
-                }
-            )
-            yield "data: [DONE]\n\n"
+            yield {
+                **metadata(plan, stage),
+                "pi_plan": plan,
+                "event": "plan_ready" if stage == "plan" else "plan_completed",
+            }
+            yield Signal.DONE
         except (OSError, ValueError, KeyError) as exc:
             message = (
                 str(exc) if isinstance(exc, ValueError) else "无法读取或保存计划。"
             )
             await save("failed", error=message)
             release()
-            yield pi._frame(
-                {
-                    **metadata(plan, stage),
-                    "pi_plan": plan,
-                    "error": {"message": message},
-                }
-            )
+            yield {
+                **metadata(plan, stage),
+                "pi_plan": plan,
+                "error": {"message": message},
+            }
         finally:
             finish()
 
-    return pi.PiResponse(
+    return PiResponse(
         stream(),
         release=finish,
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )

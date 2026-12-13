@@ -22,6 +22,7 @@ from time import monotonic
 
 import anyio
 
+from agent_registry import Policy, Tool, ToolRegistry
 from app_paths import app_dir, sessions_dir
 from local_paths import is_plain_directory, is_plain_file, pin_directory
 from sanitizer import Sanitizer
@@ -1350,37 +1351,40 @@ def _outline(root, *, path):
         raise ValueError("源码符号嵌套过深，请使用 read 定位。") from None
 
 
-async def execute_read_tool(root, name, args):
-    reads = {
-        "tree": _tree,
-        "find": _find,
-        "grep": _grep,
-        "read": _read_lines,
-        "read_image": read_image,
-        "git_status": _git_status,
-        "git_diff": _git_diff,
-        "git_log": _git_log,
-        "outline": _outline,
-    }
-    if name not in reads:
+async def execute_read_tool(root, tool: Tool | str, args):
+    # Direct callers may still supply a built-in name. Agent turns use their
+    # already-authorized entry and never re-resolve a model-provided name.
+    if isinstance(tool, str):
+        tool = tool_registry("read_only", image_capable=True).get(tool)
+    if tool is None or tool.policy is not Policy.READ:
         raise ValueError("未知的工作区读取工具。")
     try:
         return await anyio.to_thread.run_sync(
-            lambda: reads[name](root, **args), abandon_on_cancel=True
+            lambda: tool.reader(root, **args), abandon_on_cancel=True
         )
     except TypeError as error:
         raise ValueError("读取工具参数无效。") from error
 
 
 def tool_definitions(permission, *, image_capable=False, recycle_available=False):
+    return tool_registry(
+        permission, image_capable=image_capable, recycle_available=recycle_available
+    ).definitions()
+
+
+def tool_registry(
+    permission, *, image_capable=False, recycle_available=False
+) -> ToolRegistry:
     path = {"type": "string", "minLength": 1, "maxLength": 1024}
     text = {"type": "string", "maxLength": MAX_TEXT_BYTES}
     search = {"type": "string", "minLength": 1, "maxLength": 256}
     positive = {"type": "integer", "minimum": 1}
     file_arg = {"file_path": path}
 
-    def schema(name, description, properties, required):
-        return {
+    def schema(
+        name, description, properties, required, *, policy=Policy.READ, reader=None
+    ):
+        definition = {
             "type": "function",
             "function": {
                 "name": name,
@@ -1394,6 +1398,8 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
             },
         }
 
+        return Tool(definition, policy, reader=reader)
+
     tools = [
         schema(
             "tree",
@@ -1404,12 +1410,14 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                 "max_entries": {"type": "integer", "minimum": 20, "maximum": 300},
             },
             [],
+            reader=_tree,
         ),
         schema(
             "find",
             "Recursively find workspace files by glob. Paths are relative to the workspace.",
             {"pattern": search, "directory": path},
             ["pattern"],
+            reader=_find,
         ),
         schema(
             "grep",
@@ -1423,36 +1431,42 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                 "files_only": {"type": "boolean"},
             },
             ["pattern"],
+            reader=_grep,
         ),
         schema(
             "read",
             "Read a UTF-8 workspace file. Offset and limit refer to line numbers.",
             {**file_arg, "offset": positive, "limit": {**positive, "maximum": 400}},
             ["file_path"],
+            reader=_read_lines,
         ),
         schema(
             "git_status",
             "Inspect read-only Git status in the workspace repository root.",
             {},
             [],
+            reader=_git_status,
         ),
         schema(
             "git_diff",
             "Inspect unstaged changes or use staged=true for the staged diff. Optionally scope to a workspace-relative path.",
             {"staged": {"type": "boolean"}, "path": path},
             [],
+            reader=_git_diff,
         ),
         schema(
             "git_log",
             "Read recent commits from the current branch. Optionally scope to a workspace-relative path.",
             {"limit": {**positive, "maximum": 30}, "path": path},
             [],
+            reader=_git_log,
         ),
         schema(
             "outline",
             "Locate top-level symbols and methods in Python, TypeScript, JavaScript or Java. Use the returned line ranges with read.",
             {"path": path},
             ["path"],
+            reader=_outline,
         ),
     ]
     if image_capable:
@@ -1462,9 +1476,11 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                 "Read a PNG, JPEG, WebP or GIF workspace image.",
                 file_arg,
                 ["file_path"],
+                reader=read_image,
             )
         )
     if permission in {"ask", "auto_edit"}:
+        edit_policy = Policy.AUTO_EDIT if permission == "auto_edit" else Policy.ASK_FILE
         tools.extend(
             [
                 schema(
@@ -1472,12 +1488,14 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                     "Replace one exact occurrence in a text file. Read it before editing.",
                     {**file_arg, "old_text": text, "new_text": text},
                     ["file_path", "old_text", "new_text"],
+                    policy=edit_policy,
                 ),
                 schema(
                     "write",
                     "Create or replace a workspace UTF-8 text file.",
                     {**file_arg, "content": text},
                     ["file_path", "content"],
+                    policy=edit_policy,
                 ),
                 schema(
                     "run_command",
@@ -1491,6 +1509,7 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                         "timeout_sec": {"type": "number"},
                     },
                     ["command"],
+                    policy=Policy.SESSION_COMMAND,
                 ),
             ]
         )
@@ -1501,9 +1520,10 @@ def tool_definitions(permission, *, image_capable=False, recycle_available=False
                     "Move an existing workspace file to the Recycle Bin only after user approval.",
                     file_arg,
                     ["file_path"],
+                    policy=Policy.ASK_FILE,
                 )
             )
-    return tools
+    return ToolRegistry(tools)
 
 
 def validate_command(command, timeout_sec=90):

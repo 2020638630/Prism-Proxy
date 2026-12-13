@@ -5,6 +5,7 @@ from uuid import uuid4
 import anyio
 import httpx
 import pytest
+from agent_events import as_sse
 
 from agent_sessions import AgentSessionStore
 import pi_runtime
@@ -100,8 +101,10 @@ async def _turn(request, workspace, store, approvals=None):
                 approvals.append(str(error))
 
     async with anyio.create_task_group() as tasks:
-        async for line in pi_runtime._events(
-            request, "http://127.0.0.1:4000/v1", "test-key", workspace, store, False
+        async for line in as_sse(
+            pi_runtime.turn_events(
+                request, "http://127.0.0.1:4000/v1", "test-key", workspace, store, False
+            )
         ):
             if line.startswith("data: {"):
                 frame = json.loads(line.removeprefix("data: "))
