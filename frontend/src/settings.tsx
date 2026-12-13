@@ -249,7 +249,7 @@ function Channels({ providers, nativeModels, setProviders, reload, onNavigate }:
           <Badge>{totalGoogleServices} 项服务 · {enabledGoogle} 已启用</Badge>
         </div>
         <h3 className="channel-title">Google</h3>
-        <p className="micro">{nativeGroups.length || providers.some(provider => provider.name === 'vertex-maas') ? 'Google Cloud Vertex AI、Google AI Studio 和 Colab' : 'Google AI Studio 和 Colab'}</p>
+        <p className="micro">{nativeGroups.length || providers.some(provider => provider.name === 'vertex-maas') ? 'Google Cloud Vertex AI、Google AI Studio' : 'Google AI Studio'}</p>
         <div className="channel-foot">
           <span className="tabular">{quantityForCount(totalGoogleModels)} 个模型</span>
           <button type="button" className="btn-ghost-glass" onClick={() => setGoogleOpen(true)}>查看配置<ChevronRight size={15} /></button>

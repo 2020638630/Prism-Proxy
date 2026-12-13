@@ -40,7 +40,7 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 
 ```json
 {
-  "model": "colab-image/qwen-image-2.1",
+  "model": "local-image/example-image",
   "prompt": "雨后的街道",
   "size": "1024x1024",
   "n": 1,
@@ -50,7 +50,7 @@ Invoke-RestMethod "$base/v1/chat/completions" -Method Post -Headers $headers -Co
 }
 ```
 
-返回的图片由上游服务生成。Colab 通道需要先启动服务和端口转发，见 [运行手册](OPERATIONS.md#生图服务)。
+示例需要先在配置文件中声明生图通道并启动相应的上游服务，见 [运行手册](OPERATIONS.md#生图服务)。
 
 ## 本机 Agent 和管理接口
 

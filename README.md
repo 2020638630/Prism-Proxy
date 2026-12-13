@@ -1,6 +1,6 @@
 # Prism（棱镜）
 
-Prism（棱镜）把多个模型服务汇聚到一个本地网关，并提供工作区 Agent 与极简液态玻璃（Prism Optical）控制台。用统一的 OpenAI / Claude 兼容接口接入 AI Studio、DeepSeek、Ollama 和其他模型服务，在同一个控制台里切换模型、管理配置和限额、查看用量、对话与管理 Colab 生图算力。
+Prism（棱镜）把多个模型服务汇聚到一个本地网关，并提供工作区 Agent 与极简液态玻璃（Prism Optical）控制台。用统一的 OpenAI / Claude 兼容接口接入 AI Studio、DeepSeek、Ollama 和其他模型服务，在同一个控制台里切换模型、管理配置和限额、查看用量、对话和处理工作区任务。
 
 ## 能做什么
 
@@ -9,7 +9,6 @@ Prism（棱镜）把多个模型服务汇聚到一个本地网关，并提供工
 | [用量看板](http://127.0.0.1:4000/dashboard) | 查看请求、Token、缓存、估算费用和全局限额，支持按会话筛选。 |
 | [模型与服务](http://127.0.0.1:4000/model-settings) | 管理通道、模型列表、价格、限额、连通性测试与本地代理端点。 |
 | [AI 对话](http://127.0.0.1:4000/model-settings?tab=chat) | 普通对话、可恢复的 Agent 会话，以及带文件审批的工作区模式。 |
-| [Colab 算力](http://127.0.0.1:4000/studio) | 通过本机或 WSL2/Colab 隧道生图，含看门狗到期/空闲释放与 97% 显存动态预算监控。 |
 
 ## 快速开始
 
@@ -72,7 +71,7 @@ HTML 和 SVG 提供隔离的静态预览。Mermaid 使用随控制台构建的�
 ## 文档
 
 - [API 参考](API.md) · 聊天、生图、会话和工具恢复接口。
-- [运行手册](OPERATIONS.md) · 配置、权限、日志、Colab 看门狗与用量。
+- [运行手册](OPERATIONS.md) · 配置、权限、日志与用量。
 - [模型与价格维护](MODEL_SOURCES.md) · 官方信息源和复核流程。
 - [安全策略](SECURITY.md) · 本机访问边界、凭据隔离与漏洞反馈方式。
 - [变更日志](CHANGELOG.md) · 公开发布和功能更新记录。

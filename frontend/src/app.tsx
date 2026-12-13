@@ -2,26 +2,24 @@ import * as Switch from '@radix-ui/react-switch'
 import { Minus, PanelLeftClose, PanelLeftOpen, Square, Sun, X } from 'lucide-react'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
-import { api, desktopRuntime, isWorking, phaseLabel, phaseTone, type Health } from './api'
+import { api, desktopRuntime } from './api'
 import { SegmentedTabs } from './ui'
 
 const Dashboard = lazy(() => import('./dashboard').then(module => ({ default: module.Dashboard })))
 const Settings = lazy(() => import('./settings').then(module => ({ default: module.Settings })))
-const Studio = lazy(() => import('./studio').then(module => ({ default: module.Studio })))
 const Chat = lazy(() => import('./chat').then(module => ({ default: module.Chat })))
 
 const chatPath = '/chat'
 const darkScheme = '(prefers-color-scheme: dark)'
 const forcedColors = '(forced-colors: active)'
 
-type NavPath = '/chat' | '/dashboard' | '/studio' | '/model-settings'
+type NavPath = '/chat' | '/dashboard' | '/model-settings'
 type ThemeMode = 'system' | 'light' | 'dark'
 type ContrastMode = 'normal' | 'high'
 
 const navOptions: readonly { value: NavPath; label: string }[] = [
   { value: chatPath, label: 'AI 对话' },
   { value: '/dashboard', label: '用量看板' },
-  { value: '/studio', label: 'Colab 算力' },
   { value: '/model-settings', label: '模型与服务' },
 ]
 
@@ -29,7 +27,6 @@ function resolveRoute(loc: Pick<Location, 'pathname' | 'search'>): NavPath {
   const pathname = loc.pathname === '/settings' ? '/model-settings' : loc.pathname
   const tab = new URLSearchParams(loc.search).get('tab')
   if (pathname === chatPath || (pathname === '/model-settings' && tab === 'chat')) return chatPath
-  if (pathname === '/studio') return '/studio'
   if (pathname === '/model-settings') return '/model-settings'
   return '/dashboard'
 }
@@ -41,53 +38,6 @@ function applyAppearance(update: () => void, animate: boolean) {
   } else {
     document.startViewTransition(() => { flushSync(update) })
   }
-}
-
-function useColabHealth() {
-  const [health, setHealth] = useState<Health>()
-  const [error, setError] = useState('')
-  const timer = useRef<number | undefined>(undefined)
-  const pending = useRef<AbortController | undefined>(undefined)
-  const interval = useRef(15000)
-
-  const refresh = useCallback(async () => {
-    window.clearTimeout(timer.current)
-    pending.current?.abort()
-    const controller = new AbortController()
-    pending.current = controller
-    const started = Date.now()
-    try {
-      const data = await api<Health>('/local/colab-health', {
-        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]),
-      })
-      if (controller.signal.aborted) return
-      setHealth(data)
-      setError('')
-      interval.current = isWorking(data.phase) ? 3000 : 15000
-    } catch {
-      if (!controller.signal.aborted) setError('无法查询 Colab 状态')
-    } finally {
-      if (!controller.signal.aborted) {
-        timer.current = window.setTimeout(refresh, Math.max(0, interval.current - (Date.now() - started)))
-      }
-    }
-  }, [])
-
-  useEffect(() => {
-    void refresh()
-    return () => {
-      pending.current?.abort()
-      window.clearTimeout(timer.current)
-    }
-  }, [refresh])
-
-  function update(next: Health) {
-    interval.current = isWorking(next.phase) ? 3000 : 15000
-    setHealth(next)
-    setError('')
-  }
-
-  return { health, error, refresh, update }
 }
 
 export function App() {
@@ -144,7 +94,6 @@ export function App() {
   }
 
   const appearanceRef = useRef<HTMLDivElement>(null)
-  const colab = useColabHealth()
 
   const navigate = useCallback((nextPath: string) => {
     if (window.location.pathname + window.location.search !== nextPath) {
@@ -300,9 +249,10 @@ export function App() {
       if (!event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return
       const key = event.key.toLowerCase()
       const dialog = document.querySelector('[data-state="open"][role="dialog"], [data-state="open"][role="alertdialog"]')
-      if (!event.shiftKey && /^[1-4]$/.test(key) && !dialog) {
+      const target = /^[1-9]$/.test(key) ? navOptions[Number(key) - 1] : undefined
+      if (!event.shiftKey && target && !dialog) {
         event.preventDefault()
-        navigate(navOptions[Number(key) - 1].value)
+        navigate(target.value)
         return
       }
       if (route !== chatPath) return
@@ -322,8 +272,6 @@ export function App() {
   }, [navigate, route, railOpen])
 
   const port = location.port || (location.protocol === 'https:' ? '443' : '80')
-  const gpuTone = colab.error ? 'bad' : phaseTone(colab.health)
-  const gpuLabel = colab.error || phaseLabel(colab.health)
 
   return <>
     <div className="prism-backdrop" aria-hidden="true">
@@ -363,16 +311,6 @@ export function App() {
         </div>
 
         <div className="top-bar-right" ref={appearanceRef} data-tauri-drag-region>
-          <button
-            type="button"
-            className="gpu-quick-pill"
-            onClick={() => navigate('/studio')}
-            title={gpuLabel}
-          >
-            <span className={'live-dot ' + gpuTone} />
-            <span>{colab.health?.phase === 'ready' && !colab.error && colab.health.status === 'ok' ? gpuLabel : (colab.health?.gpu || 'Colab') + ' · ' + gpuLabel}</span>
-          </button>
-
           <button
             type="button"
             className={'btn-ghost-glass' + (appearanceOpen ? ' is-active' : '')}
@@ -447,9 +385,8 @@ export function App() {
 
       <main className="page-viewport">
         <Suspense fallback={<div className="scroll-module"><div className="panel empty">正在加载控制台…</div></div>}>
-          {route === '/studio' ? <Studio colab={colab} onNavigate={navigate} /> :
-            route === chatPath ? <Chat railOpen={railOpen} onToggleRail={toggleRail} onNavigate={navigate} /> :
-              route === '/model-settings' ? <Settings search={currentUrl.search} onNavigate={navigate} /> : <Dashboard onNavigate={navigate} />}
+          {route === chatPath ? <Chat railOpen={railOpen} onToggleRail={toggleRail} onNavigate={navigate} /> :
+            route === '/model-settings' ? <Settings search={currentUrl.search} onNavigate={navigate} /> : <Dashboard onNavigate={navigate} />}
         </Suspense>
       </main>
     </div>

@@ -11,8 +11,8 @@ import openai_compat as compat
 import prism_gateway as vp
 from usage import Usage
 
-MODEL = "qwen-image-2.1"
-QUALIFIED_MODEL = "colab-image/" + MODEL
+MODEL = "fixture-draw"
+QUALIFIED_MODEL = "fixture-image/" + MODEL
 ROUTE = "/v1/images/generations"
 UPSTREAM = "http://127.0.0.1:8000" + ROUTE
 IMAGE_RESPONSE = {
@@ -23,16 +23,12 @@ IMAGE_RESPONSE = {
 
 
 @pytest.fixture
-def gateway(tmp_path, monkeypatch):
+def gateway(tmp_path, monkeypatch, image_catalog):
     monkeypatch.setenv("LIMIT_MODE", "warn")
     monkeypatch.setenv("SANITIZE_ENABLED", "1")
     monkeypatch.setenv("SANITIZE_PII", "1")
     monkeypatch.setenv("HTTPS_PROXY", "http://should-not-be-used.invalid:8888")
     monkeypatch.setenv("UPSTREAM_PROXY", "http://should-not-be-used.invalid:8888")
-    monkeypatch.delenv("COLAB_IMAGE_API_KEY", raising=False)
-    monkeypatch.setattr(
-        compat, "CONFIG_FILE", str(Path(vp.__file__).with_name("providers.json"))
-    )
     ledger = Usage(str(tmp_path))
     monkeypatch.setattr(vp, "USAGE", ledger)
     with TestClient(vp.app) as client:
@@ -64,17 +60,10 @@ def ledger_row(ledger):
 @pytest.mark.parametrize("model", [MODEL, QUALIFIED_MODEL])
 def test_image_generation_forwarding(gateway, upstream, monkeypatch, model):
     client, ledger = gateway
-    heartbeats = []
-
-    def heartbeat():
-        heartbeats.append(True)
-        raise RuntimeError("synthetic heartbeat scheduling failure")
-
-    monkeypatch.setattr(vp.COLAB_RUNTIME, "touch_heartbeat", heartbeat)
     secret = "private-user@example.com"
-    bearer = "test-colab-bearer" if model == QUALIFIED_MODEL else None
+    bearer = "test-image-bearer" if model == QUALIFIED_MODEL else None
     if bearer:
-        monkeypatch.setenv("COLAB_IMAGE_API_KEY", bearer)
+        monkeypatch.setenv("FIXTURE_IMAGE_API_KEY", bearer)
 
     def handler(request):
         assert request.method == "POST"
@@ -109,10 +98,9 @@ def test_image_generation_forwarding(gateway, upstream, monkeypatch, model):
     )
     assert result.status_code == 200
     assert result.json() == IMAGE_RESPONSE
-    assert heartbeats == [True]
     row = ledger_row(ledger)
     assert row["model"] == QUALIFIED_MODEL
-    assert row["provider"] == "colab-image"
+    assert row["provider"] == "fixture-image"
     assert row["ok"] is True
     assert row["in"] == row["out"] == row["cache"] == 0
     assert row["ms"] >= 0
@@ -126,23 +114,6 @@ def test_image_generation_forwarding(gateway, upstream, monkeypatch, model):
     assert stats["missing_prices"] == []
 
 
-def test_other_image_provider_does_not_touch_colab(gateway, monkeypatch):
-    client, _ = gateway
-    cfg = {"image_generation": True, "models": [MODEL]}
-    monkeypatch.setattr(compat, "resolve", lambda model: ("other-image", MODEL, cfg))
-    monkeypatch.setattr(
-        compat, "forward_images_generations", lambda *args: (200, IMAGE_RESPONSE)
-    )
-
-    def unexpected():
-        pytest.fail("A non-Colab image provider touched the Colab heartbeat")
-
-    monkeypatch.setattr(vp.COLAB_RUNTIME, "touch_heartbeat", unexpected)
-    assert (
-        client.post(ROUTE, json={"model": MODEL, "prompt": "test"}).status_code == 200
-    )
-
-
 @pytest.mark.parametrize(
     ("failure", "status"),
     [
@@ -153,14 +124,9 @@ def test_other_image_provider_does_not_touch_colab(gateway, monkeypatch):
         (200, 502),
     ],
 )
-def test_image_generation_errors(gateway, upstream, monkeypatch, failure, status):
+def test_image_generation_errors(gateway, upstream, failure, status):
     client, ledger = gateway
     private = "private upstream response content"
-
-    def unexpected():
-        pytest.fail("A failed Colab image request touched the heartbeat")
-
-    monkeypatch.setattr(vp.COLAB_RUNTIME, "touch_heartbeat", unexpected)
 
     def handler(request):
         assert json.loads(request.content)["response_format"] == "unsupported"
@@ -186,16 +152,10 @@ def test_image_generation_errors(gateway, upstream, monkeypatch, failure, status
     assert client.get("/stats").json()["errors"][0]["status_code"] == status
 
 
-def test_colab_success_status_without_images_does_not_touch_heartbeat(
-    gateway, upstream, monkeypatch
-):
+def test_image_empty_result_is_forwarded(gateway, upstream):
     client, _ = gateway
     upstream(lambda request: httpx.Response(200, json={"data": []}))
 
-    def unexpected():
-        pytest.fail("An empty Colab image result touched the heartbeat")
-
-    monkeypatch.setattr(vp.COLAB_RUNTIME, "touch_heartbeat", unexpected)
     result = client.post(ROUTE, json={"model": MODEL, "prompt": "test"})
     assert result.status_code == 200
     assert result.json() == {"data": []}
@@ -207,7 +167,7 @@ def test_colab_success_status_without_images_does_not_touch_heartbeat(
         ({"model": MODEL, "prompt": "  "}, 400),
         ({"model": MODEL, "prompt": {"text": "do not echo this"}}, 400),
         ({"model": "ollama/qwen2.5:7b", "prompt": "test"}, 404),
-        ({"model": "colab-image/nonexistent", "prompt": "test"}, 404),
+        ({"model": "fixture-image/nonexistent", "prompt": "test"}, 404),
     ],
 )
 def test_image_route_rejects_invalid_requests(gateway, upstream, body, status):

@@ -621,4 +621,9 @@ def test_existing_local_configuration_writes_also_require_current_key(
     assert (
         client.put("/local/model-prices", headers=MANAGE, json=body).status_code == 401
     )
-    assert client.post("/local/colab-stop", headers=MANAGE).status_code == 401
+    assert (
+        client.post(
+            "/local/provider-settings/custom", headers=MANAGE, json={}
+        ).status_code
+        == 401
+    )

@@ -91,6 +91,14 @@ def load_providers(path: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     for name, cfg in raw.items():
         if name.startswith("_") or not isinstance(cfg, dict):
             continue
+        # Retire only the former built-in preset. Never rewrite the user's document.
+        if name == "colab-image" and {k: v for k, v in cfg.items() if k != "_note"} == {
+            "base_url": "http://127.0.0.1:8000/v1",
+            "api_key_env": "COLAB_IMAGE_API_KEY",
+            "models": ["qwen-image-2.1"],
+            "image_generation": True,
+        }:
+            continue
         if name == "aistudio" and isinstance(cfg.get("native_chat_models"), list):
             cfg = {**cfg, "models": cfg["native_chat_models"]}
         out[name] = cfg
@@ -674,11 +682,9 @@ def forward_images_generations(
         ) as c:
             response = c.post(url, json=payload, headers=_headers(cfg))
     except (httpx.ConnectError, httpx.ConnectTimeout):
-        return error(503, "无法连接生图服务，请检查 Colab 服务和本地端口转发。")
+        return error(503, "无法连接生图服务，请检查上游地址和端口转发。")
     except httpx.TimeoutException:
-        return error(
-            502, "等待生图服务响应超时，请检查 Colab 服务、队列和本地端口转发。"
-        )
+        return error(502, "等待生图服务响应超时，请检查上游服务、队列和端口转发。")
     except (httpx.HTTPError, httpx.InvalidURL):
         return error(502, "生图服务通信失败，请检查上游服务和本地端口转发。")
 

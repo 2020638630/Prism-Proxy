@@ -1,10 +1,9 @@
 export interface Provider { name: string; models: string[]; upstream_models: string[]; configured: boolean; enabled: boolean; kind: 'image' | 'chat' }
 export interface Inventory { providers: Provider[]; native_models: string[]; reasoning_efforts?: Record<string, string[]>; vertex_enabled?: boolean }
 
-export const googleServices = ['aistudio', 'vertex-maas', 'colab-image']
+export const googleServices = ['aistudio', 'vertex-maas']
 const providerLabels: Record<string, { title: string; source: string }> = {
   ollama: { title: 'Ollama', source: '本机运行的 Ollama 模型服务' },
-  'colab-image': { title: 'Colab 生图', source: 'Google Colab GPU，通过本地隧道连接 Qwen-Image 服务' },
   'vertex-maas': { title: 'Vertex AI MaaS', source: 'Google Cloud 托管的合作伙伴模型' },
   deepseek: { title: 'DeepSeek', source: '深度求索官方 API' },
   glm: { title: '智谱开放平台', source: '智谱 AI 官方 API，提供 GLM 系列模型' },
@@ -34,14 +33,14 @@ interface ModelOption { id: string; label: string; kind: Provider['kind'] }
 interface ModelPlatform { id: string; title: string; models: ModelOption[] }
 
 const googleRouteLabels: Record<string, string> = {
-  aistudio: 'AI Studio', 'vertex-maas': 'MaaS', 'colab-image': 'Colab',
+  aistudio: 'AI Studio', 'vertex-maas': 'MaaS',
 }
 
 function option(id: string, label: string, kind: Provider['kind'] = 'chat'): ModelOption {
   return { id, label, kind }
 }
 
-export function modelPlatforms(inventory: Inventory, includeImages = false): ModelPlatform[] {
+export function modelPlatforms(inventory: Inventory): ModelPlatform[] {
   const platforms: ModelPlatform[] = []
   const google: ModelPlatform = { id: 'google', title: 'Google', models: [] }
   const standardMaaS = 'vertex-maas/deepseek-ai/deepseek-v4.1-flash-maas'
@@ -52,7 +51,7 @@ export function modelPlatforms(inventory: Inventory, includeImages = false): Mod
   }
 
   for (const provider of inventory.providers) {
-    if (!provider.enabled || !provider.configured || (!includeImages && provider.kind === 'image')) continue
+    if (!provider.enabled || !provider.configured || provider.kind === 'image') continue
     const prefix = Object.hasOwn(googleRouteLabels, provider.name) ? googleRouteLabels[provider.name] : undefined
     const models = [...new Set(provider.models)].map(id => {
       const name = id.slice(provider.name.length + 1)

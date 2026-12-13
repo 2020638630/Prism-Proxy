@@ -81,7 +81,6 @@ impl Status {
 enum Action {
     Retry,
     Restart,
-    Watchdog,
     Quit,
 }
 
@@ -107,7 +106,7 @@ fn console_route(url: &Url) -> bool {
         && url.password().is_none()
         && matches!(
             url.path(),
-            "/" | "/chat" | "/dashboard" | "/studio" | "/model-settings" | "/settings"
+            "/" | "/chat" | "/dashboard" | "/model-settings" | "/settings"
         )
 }
 
@@ -492,7 +491,6 @@ fn request_exit(app: &AppHandle) {
 struct Tray {
     _icon: TrayIcon<tauri::Wry>,
     gateway: MenuItem<tauri::Wry>,
-    watchdog: MenuItem<tauri::Wry>,
     restart: MenuItem<tauri::Wry>,
 }
 
@@ -501,18 +499,15 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
     let toggle = item("toggle", "显示／隐藏主窗", true)?;
     let chat = item("chat", "AI 对话", true)?;
     let dashboard = item("dashboard", "用量看板", true)?;
-    let studio = item("studio", "Colab 算力", true)?;
     let gateway = item("gateway", Status::Starting.label(), false)?;
     let build = item("build", BUILD, false)?;
-    let watchdog = item("watchdog", "Colab 看门狗 · 点击查询", true)?;
     let restart = item("restart", "重启托管网关", false)?;
     let exit = item("exit", "退出 Prism", true)?;
     let line = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(
         app,
         &[
-            &toggle, &chat, &dashboard, &studio, &line, &gateway, &build, &watchdog, &restart,
-            &exit,
+            &toggle, &chat, &dashboard, &line, &gateway, &build, &restart, &exit,
         ],
     )?;
     let tray = TrayIconBuilder::with_id("prism")
@@ -523,10 +518,6 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
             "toggle" => toggle_window(app),
             "chat" => show_route(app, Some("/chat")),
             "dashboard" => show_route(app, Some(HOME)),
-            "studio" => show_route(app, Some("/studio")),
-            "watchdog" => {
-                let _ = app.state::<Desktop>().actions.send(Action::Watchdog);
-            }
             "restart" => {
                 let _ = app.state::<Desktop>().actions.send(Action::Restart);
             }
@@ -560,7 +551,6 @@ fn tray(app: &AppHandle) -> tauri::Result<Tray> {
     Ok(Tray {
         _icon: tray.build(app)?,
         gateway,
-        watchdog,
         restart,
     })
 }
@@ -680,11 +670,6 @@ fn manage_gateway(app: AppHandle, tray: Tray, actions: Receiver<Action>) {
                     gateway = client
                         .as_ref()
                         .and_then(|client| start_gateway(&app, &tray, client));
-                }
-            }
-            Action::Watchdog => {
-                if let Some(client) = &client {
-                    let _ = tray.watchdog.set_text(gateway::watchdog(client));
                 }
             }
             Action::Restart => {
@@ -882,6 +867,7 @@ mod tests {
         assert!(console_route(&console_url("/chat")));
         assert!(console_route(&console_url("/model-settings?tab=pricing")));
         for url in [
+            "http://127.0.0.1:4000/studio",
             "http://localhost:4000/chat",
             "http://127.0.0.1:4001/chat",
             "https://127.0.0.1:4000/chat",

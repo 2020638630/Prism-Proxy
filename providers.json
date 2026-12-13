@@ -16,14 +16,6 @@
     "image_input_models": ["qwen2.5vl:3b"]
   },
 
-  "colab-image": {
-    "base_url": "http://127.0.0.1:8000/v1",
-    "api_key_env": "COLAB_IMAGE_API_KEY",
-    "models": ["qwen-image-2.1"],
-    "image_generation": true,
-    "_note": "Google Colab L4 远端 Qwen-Image-2.1 生图服务（经本地 SSH 端口转发）"
-  },
-
   "vertex-maas": {
     "base_url": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi",
     "project_env": "GOOGLE_CLOUD_PROJECT",

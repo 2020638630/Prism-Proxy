@@ -1,9 +1,6 @@
 import json
-import shutil
 from pathlib import Path
-from types import SimpleNamespace
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -14,8 +11,7 @@ from usage import Usage
 BASE = "http://127.0.0.1:4000"
 ORIGIN = {"Origin": BASE}
 SETTINGS = "/local/provider-settings"
-STOP = "/local/colab-stop"
-IMAGE = "colab-image/qwen-image-2.1"
+IMAGE = "fixture-image/fixture-draw"
 
 
 def _local_client(peer="127.0.0.1"):
@@ -28,17 +24,14 @@ def _local_client(peer="127.0.0.1"):
 
 
 @pytest.fixture
-def client(tmp_path, monkeypatch):
+def client(tmp_path, monkeypatch, image_catalog):
     monkeypatch.setattr(
         vp, "PROVIDER_SWITCHES", control.ProviderSwitches(tmp_path / "switches.json")
     )
-    providers = tmp_path / "providers.json"
-    shutil.copyfile(Path(vp.__file__).with_name("providers.json"), providers)
-    monkeypatch.setattr(vp.compat, "CONFIG_FILE", str(providers))
     env = tmp_path / ".env"
     monkeypatch.setenv("ENV_FILE", str(env))
     monkeypatch.setattr(vp.compat, "ENV_FILE", str(env))
-    monkeypatch.delenv("COLAB_IMAGE_API_KEY", raising=False)
+    monkeypatch.setenv("FIXTURE_IMAGE_API_KEY", "fixture")
     prices = tmp_path / "prices.json"
     prices.write_text(
         json.dumps({"_note": "test note", "_fx": {"CNY": 7}}), encoding="utf-8"
@@ -61,24 +54,24 @@ def test_dashboard_inventory_and_persistent_switch(client, monkeypatch):
 
     monkeypatch.setattr(vp.compat, "forward_images_generations", never)
     inventory = client.get(SETTINGS).json()
-    colab = next(p for p in inventory["providers"] if p["name"] == "colab-image")
-    assert colab == {
-        "name": "colab-image",
+    image = next(p for p in inventory["providers"] if p["name"] == "fixture-image")
+    assert image == {
+        "name": "fixture-image",
         "models": [IMAGE],
-        "upstream_models": ["qwen-image-2.1"],
+        "upstream_models": ["fixture-draw"],
         "configured": True,
-        "api_key_env": "COLAB_IMAGE_API_KEY",
-        "key_configured": False,
-        "key_required": False,
+        "api_key_env": "FIXTURE_IMAGE_API_KEY",
+        "key_configured": True,
+        "key_required": True,
         "enabled": True,
         "kind": "image",
     }
-    route = SETTINGS + "/colab-image"
+    route = SETTINGS + "/fixture-image"
     assert client.put(route, headers=ORIGIN, json={"enabled": False}).status_code == 200
     reloaded = control.ProviderSwitches(vp.PROVIDER_SWITCHES.path)
-    assert reloaded.disabled() == {"colab-image"}
+    assert reloaded.disabled() == {"fixture-image"}
     assert IMAGE not in {m["id"] for m in client.get("/v1/models").json()["data"]}
-    for model in (IMAGE, "qwen-image-2.1"):
+    for model in (IMAGE, "fixture-draw"):
         response = client.post(
             "/v1/images/generations", json={"model": model, "prompt": "test"}
         )
@@ -117,21 +110,17 @@ def test_disabled_chat_never_falls_back_to_a_different_provider(client, model):
         {"Host": "rebind.invalid", "Origin": "http://rebind.invalid"},
     ],
 )
-def test_mutations_require_loopback_same_origin(client, monkeypatch, headers):
-    monkeypatch.setattr(
-        vp.COLAB_RUNTIME, "stop", lambda: pytest.fail("Rejected request ran CLI")
-    )
-    assert client.post(STOP, headers=headers).status_code == 403
+def test_mutations_require_loopback_same_origin(client, headers):
     assert (
         client.put(
-            SETTINGS + "/colab-image", headers=headers, json={"enabled": False}
+            SETTINGS + "/fixture-image", headers=headers, json={"enabled": False}
         ).status_code
         == 403
     )
     assert vp.PROVIDER_SWITCHES.disabled() == set()
     assert (
         client.put(
-            SETTINGS + "/colab-image/models",
+            SETTINGS + "/fixture-image/models",
             headers=headers,
             json={"models": ["new-image"]},
         ).status_code
@@ -152,101 +141,32 @@ def test_mutations_require_loopback_same_origin(client, monkeypatch, headers):
     )
 
 
-def test_remote_peer_cannot_use_management_even_with_loopback_headers(monkeypatch):
-    monkeypatch.setattr(
-        vp.COLAB_RUNTIME, "stop", lambda: pytest.fail("Remote request ran CLI")
-    )
+def test_remote_peer_cannot_use_management_even_with_loopback_headers():
     with _local_client("192.0.2.4") as remote:
         assert remote.get(SETTINGS).status_code == 403
-        assert remote.post(STOP, headers=ORIGIN).status_code == 403
-
-
-def test_release_uses_fixed_cli_command_and_excludes_proxy_secrets(
-    client, tmp_path, monkeypatch
-):
-    cli = tmp_path / "qwen_image_cli.py"
-    cli.touch()
-    runtime = control.ColabRuntime(cli)
-    monkeypatch.setattr(runtime, "available", lambda: True)
-    monkeypatch.setattr(vp, "COLAB_RUNTIME", runtime)
-    monkeypatch.setenv("COLAB_IMAGE_API_KEY", "not-for-cli")
-    monkeypatch.setenv("COLAB_WSL_DISTRO", "Ubuntu-test")
-    calls = []
-
-    def simulated(args, **kwargs):
-        assert args == [
-            control.sys.executable,
-            "-I",
-            str(cli),
-            "stop",
-            "--session",
-            "qwen-img",
-        ]
-        assert kwargs["timeout"] == 60
-        assert kwargs["cwd"] == cli.parent
-        assert "COLAB_IMAGE_API_KEY" not in kwargs["env"]
-        assert kwargs["env"]["COLAB_WSL_DISTRO"] == "Ubuntu-test"
-        assert runtime.stop() == "busy"
-        calls.append(args)
-        return SimpleNamespace(returncode=0)
-
-    monkeypatch.setattr(control.subprocess, "run", simulated)
-    result = client.post(STOP, headers=ORIGIN, json={"session": "different-session"})
-    assert result.status_code == 200
-    assert result.json() == {"status": "stopped"}
-    assert len(calls) == 1
-
-
-@pytest.mark.parametrize(
-    ("result", "status"), [("failed", 502), ("timeout", 504), ("busy", 409)]
-)
-def test_release_reports_unconfirmed_stop(client, monkeypatch, result, status):
-    monkeypatch.setattr(vp.COLAB_RUNTIME, "stop", lambda: result)
-    assert client.post(STOP, headers=ORIGIN).status_code == status
-
-
-def test_health_checks_fixed_local_target_without_system_proxy(client, monkeypatch):
-    original = httpx.Client
-
-    def handler(request):
-        assert request.method == "GET"
-        assert str(request.url) == "http://127.0.0.1:8000/health"
-        return httpx.Response(
-            200, json={"status": "loading", "gpu": "NVIDIA L4", "other": "not exposed"}
+        assert (
+            remote.put(
+                SETTINGS + "/deepseek", headers=ORIGIN, json={"enabled": False}
+            ).status_code
+            == 403
         )
-
-    def fake_client(**kwargs):
-        assert kwargs["trust_env"] is False
-        return original(transport=httpx.MockTransport(handler), **kwargs)
-
-    monkeypatch.setattr(control.httpx, "Client", fake_client)
-    assert client.get("/local/colab-health?url=https://untrusted.invalid").json() == {
-        "status": "loading",
-        "phase": "loading_model",
-        "tunnel_running": False,
-        "gpu": "NVIDIA L4",
-        "model": "qwen-image-2.1",
-        "started_at": None,
-        "last_error": None,
-        "colab_control_available": vp.COLAB_RUNTIME.available(),
-    }
 
 
 def test_model_list_edit_preserves_other_provider_fields(client):
     path = Path(vp.compat.CONFIG_FILE)
     before = json.loads(path.read_text(encoding="utf-8"))
-    route = SETTINGS + "/colab-image/models"
+    route = SETTINGS + "/fixture-image/models"
     assert (
         client.put(
             route, headers=ORIGIN, json={"models": ["test-image", "test-image"]}
         ).status_code
         == 200
     )
-    before["colab-image"]["models"] = ["test-image"]
+    before["fixture-image"]["models"] = ["test-image"]
     assert json.loads(path.read_text(encoding="utf-8")) == before
-    assert vp.compat.resolve("test-image")[:2] == ("colab-image", "test-image")
+    assert vp.compat.resolve("test-image")[:2] == ("fixture-image", "test-image")
     found = {m["id"] for m in client.get("/v1/models").json()["data"]}
-    assert "colab-image/test-image" in found
+    assert "fixture-image/test-image" in found
     assert IMAGE not in found
     assert (
         client.put(

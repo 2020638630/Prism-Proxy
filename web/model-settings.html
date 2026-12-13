@@ -34,27 +34,12 @@
     .channel:last-child { border-bottom: 0; padding-bottom: 0; }
     #message { color: #d2ddff; margin-top: 12px; }
     #message:empty { display: none; }
-    dialog { width: min(460px, calc(100% - 36px)); color: inherit; background: #171f31; border: 1px solid #405271; border-radius: 12px; padding: 20px; }
-    dialog::backdrop { background: #0009; }
   </style>
 </head>
 <body>
 <main>
   <a href="/dashboard">← 返回用量看板</a>
   <h1>模型与服务</h1>
-
-  <section class="panel" aria-labelledby="colab-title">
-    <div class="row">
-      <h2 id="colab-title">Colab 生图</h2>
-      <span class="pill" id="colab-health" role="status">正在检查本地转发…</span>
-    </div>
-    <p class="help">连通状态来自本地 8000 端口。转发不可达时，Colab 运行时仍可能在运行。</p>
-    <div class="controls">
-      <button type="button" id="check-health">检查连通</button>
-      <button type="button" class="danger" id="release" disabled>释放 Colab GPU</button>
-      <span class="meta" id="release-help"></span>
-    </div>
-  </section>
 
   <section class="panel" aria-labelledby="provider-title">
     <div class="row">
@@ -105,24 +90,11 @@
       <ul id="native-models"></ul>
     </details>
   </section>
-
-  <dialog id="confirm-stop" aria-labelledby="stop-title">
-    <h2 id="stop-title">释放 Colab GPU？</h2>
-    <p class="help">此操作会销毁 qwen-img 运行时，并中断正在排队或生成的任务。</p>
-    <form method="dialog" class="controls">
-      <button value="cancel" autofocus>取消</button>
-      <button value="stop" class="danger">确认释放</button>
-    </form>
-  </dialog>
 </main>
 <script>
   const $ = id => document.getElementById(id);
-  const releaseDialog = $('confirm-stop');
-  let canRelease = false;
-  let releasing = false;
   let loadingSettings = false;
   let changingSwitch = false;
-  let healthVersion = 0;
   let inventoryModelIds = [];
   let priceData = { prices: {}, used_models: [], currencies: [] };
 
@@ -300,65 +272,19 @@
       renderList($('native-models'), data.native_models);
       inventoryModelIds = [...data.native_models, ...data.providers.flatMap(provider => provider.models)];
       renderPriceOptions();
-      canRelease = data.colab_stop_available;
-      if (!releasing) {
-        $('release-help').textContent = canRelease ? '' : '本机未找到 Windows 版 Colab CLI。';
-      }
     } catch (error) {
       $('channels').textContent = '无法读取通道配置';
       $('message').textContent = error.message;
-      canRelease = false;
     } finally {
       loadingSettings = false;
       $('refresh').disabled = false;
-      $('release').disabled = !canRelease || releasing;
-    }
-  }
-
-  async function checkHealth() {
-    const version = ++healthVersion;
-    const button = $('check-health');
-    button.disabled = true;
-    $('colab-health').textContent = '正在检查本地转发…';
-    try {
-      const { status } = await api('/local/colab-health');
-      if (version !== healthVersion) return;
-      $('colab-health').textContent = {
-        ok: '服务就绪', loading: '模型加载中', unreachable: '转发不可达', error: '健康接口异常'
-      }[status] || '状态未知';
-    } catch {
-      if (version === healthVersion) $('colab-health').textContent = '检查失败';
-    } finally {
-      if (version === healthVersion) button.disabled = false;
     }
   }
 
   $('refresh').addEventListener('click', refresh);
-  $('check-health').addEventListener('click', checkHealth);
-  $('release').addEventListener('click', () => {
-    releaseDialog.returnValue = 'cancel';
-    releaseDialog.showModal();
-  });
-  releaseDialog.addEventListener('close', async () => {
-    if (releaseDialog.returnValue !== 'stop' || releasing) return;
-    releasing = true;
-    $('release').disabled = true;
-    $('release-help').textContent = '正在调用 Colab CLI 释放运行时…';
-    try {
-      await api('/local/colab-stop', { method: 'POST' });
-      $('release-help').textContent = 'CLI 已确认释放 qwen-img 运行时。';
-      await checkHealth();
-    } catch (error) {
-      $('release-help').textContent = error.message;
-    } finally {
-      releasing = false;
-      $('release').disabled = !canRelease;
-    }
-  });
   refresh();
   loadPrices();
   loadBudget();
-  checkHealth();
 </script>
 </body>
 </html>

@@ -149,6 +149,7 @@ async function testConsole() {
   const planFixture = {plan_id:'00000000-0000-4000-8000-000000000008',session_id:planSession,revision:2,
     state:'awaiting_approval',steps:['Inspect the fixture'],prompt:'Inspect workspace',require_plan_approval:true,
     planner_model:'fixture/plan',executor_model:'fixture/execute',reviewer_model:'fixture/review'}
+  let retiredRequests = 0
   let planRuns = 0
   const automaticId = '00000000-0000-4000-8000-000000000009'
   const automatic = {...planFixture,plan_id:automaticId,revision:1,require_plan_approval:false}
@@ -162,12 +163,8 @@ async function testConsole() {
   const fixtureResponse = (value: unknown) => Response.json(value)
   window.fetch = async (input, init) => {
     const path = typeof input === 'string' ? input : input instanceof URL ? input.pathname : new URL(input.url).pathname
+    if (path.startsWith('/local/colab-') || path.startsWith('/local/studio-share')) retiredRequests++
     if (path === '/healthz') return fixtureResponse({ ok: true })
-    if (path === '/local/colab-health') return fixtureResponse({ status: 'ok', phase: 'ready', colab_control_available: true })
-    if (path === '/local/colab-usage') return fixtureResponse({ active_assignments: 1, balance: 20 })
-    if (path === '/local/colab-watchdog') return fixtureResponse({ alive: true, gpu_name: 'Fixture GPU', vram_budget: { total_mib: 16000, usable_mib: 15520, reserved_mib: 480, used_mib: 8000, headroom_mib: 7520 } })
-    if (path === '/local/colab-logs') return fixtureResponse({ logs: Array.from({ length: 30 }, (_, i) => 'Fixture log ' + (i + 1)).join('\n') })
-    if (path === '/local/studio-share') return fixtureResponse({ active: false })
     const gatewayFixture = () => ({ default_model: 'fixture/text', proxy_key_configured: true, can_clear_proxy_key: true })
     if (path === '/local/gateway-settings') return fixtureResponse(gatewayFixture())
     if (path === '/local/gateway-settings/proxy-key') {
@@ -406,6 +403,10 @@ async function testConsole() {
     fallbackRequests = 1
     await click(() => rootNode.querySelector('button[title="刷新当前统计"]'), 'Statistics refresh missing')
     await waitFor(() => rootNode.querySelector('.fallback-summary')?.textContent?.includes('今日自动切换 2 次'), 'Fallback notice missing')
+    const ctrlDigit = (key: string) => window.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, cancelable: true }))
+    check(ctrlDigit('4') && location.pathname === '/dashboard', 'Unused fourth shortcut must pass through')
+    check(!ctrlDigit('3'), 'Third shortcut should open settings')
+    await waitFor(() => location.pathname === '/model-settings', 'Settings shortcut failed')
     await click(() => button('模型与服务'), 'Settings navigation missing')
     await click(() => button('管理模型'), 'Provider model management missing')
     const config = await waitFor(() => document.querySelector('.fallback-config'), 'Read-only fallback settings missing')
@@ -457,19 +458,8 @@ async function testConsole() {
       check(getComputedStyle(launch).backgroundColor !== 'rgba(0, 0, 0, 0)', 'Launch preview has no surface')
     })
     await click(() => document.querySelector('[role="dialog"] [aria-label="关闭"]'), 'Probe close missing')
-    localStorage.removeItem('prism.colab-tray')
-    await click(() => button('Colab 算力'), 'Studio navigation missing')
-    await click(() => button('展开细节'), 'Studio detail toggle missing')
-    await waitFor(() => rootNode.querySelector('.log-view pre')?.textContent?.endsWith('Fixture log 30'), 'Studio fixture logs missing')
-    const measurements: Record<string, number[]> = {}
-    await inThreeThemes(theme => {
-      const module = rootNode.querySelector('.studio-module')!
-      const nodes = ['h1', '.parameter-card textarea', '.parameter-card button[type=submit]'].map(selector => module.querySelector(selector)!)
-      const bounds = nodes.map(node => node.getBoundingClientRect())
-      measurements[theme] = bounds.map(box => Number(box.bottom.toFixed(2)))
-      if (innerWidth === 1447) check(bounds.every(box => box.height > 0 && box.top >= 0 && box.bottom <= 802), 'Studio controls below first fold ' + JSON.stringify(measurements))
-    })
-    document.body.dataset.studioBounds = JSON.stringify(measurements)
+    check(!button('Colab 算力') && !rootNode.querySelector('.gpu-quick-pill'), 'Retired compute controls are still visible')
+    check(retiredRequests === 0, 'Console requested a retired compute endpoint')
     sessionStorage.setItem('prism.pi-session',planSession)
     await click(()=>button('AI 对话'),'Chat navigation missing')
     const card = await waitFor(()=>rootNode.querySelector<HTMLElement>('[aria-label="计划卡"]'),'Pending plan was not restored')

@@ -54,7 +54,7 @@ def test_vertex_absent_by_default_and_ai_studio_still_routes(
         inventory = client.get("/local/provider-settings").json()
         assert inventory["vertex_enabled"] is False
         assert inventory["native_models"] == []
-        assert {"aistudio", "deepseek", "colab-image"} <= {
+        assert {"aistudio", "deepseek"} <= {
             provider["name"] for provider in inventory["providers"]
         }
         assert all(

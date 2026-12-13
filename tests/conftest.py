@@ -1,4 +1,6 @@
+import json
 import os
+from pathlib import Path
 import sys
 import tempfile
 
@@ -17,8 +19,6 @@ os.environ["PROXY_API_KEY"] = ""
 os.environ["VERTEX_ENABLED"] = "1"
 os.environ["DEFAULT_MODEL"] = "gemini-3.8-flash"
 os.environ["CORS_ORIGINS"] = ""
-os.environ["COLAB_CLI_PATH"] = ""
-os.environ["STUDIO_SHARE_SCRIPT_PATH"] = ""
 os.environ["USAGE_DIR"] = tempfile.mkdtemp(prefix="proxy-usage-test-")
 os.environ["SIG_CACHE_FILE"] = os.path.join(
     tempfile.mkdtemp(prefix="proxy-sig-test-"), "sig.jsonl"
@@ -51,3 +51,22 @@ def _reset_logging():
         vp.setup_logging()
     except Exception:
         pass
+
+
+@pytest.fixture
+def image_catalog(tmp_path, monkeypatch):
+    import openai_compat as compat
+
+    catalog = json.loads(
+        Path(compat.__file__).with_name("providers.json").read_text(encoding="utf-8")
+    )
+    catalog["fixture-image"] = {
+        "base_url": "http://127.0.0.1:8000/v1",
+        "api_key_env": "FIXTURE_IMAGE_API_KEY",
+        "models": ["fixture-draw"],
+        "image_generation": True,
+    }
+    path = tmp_path / "providers.json"
+    path.write_text(json.dumps(catalog), encoding="utf-8")
+    monkeypatch.setattr(compat, "CONFIG_FILE", str(path))
+    monkeypatch.delenv("FIXTURE_IMAGE_API_KEY", raising=False)

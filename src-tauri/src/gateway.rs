@@ -83,10 +83,6 @@ fn json_at(client: &Client, origin: &str, path: &str) -> Option<Value> {
     serde_json::from_slice(&read_body(response)?).ok()
 }
 
-fn json(client: &Client, path: &str) -> Option<Value> {
-    json_at(client, ORIGIN, path)
-}
-
 fn prism_health(health: &Value) -> bool {
     health["ok"] == true
         && matches!(health["limit_mode"].as_str(), Some("warn" | "block"))
@@ -97,7 +93,7 @@ fn prism_identity(schema: &Value) -> bool {
     schema["info"]["title"] == "Prism"
         && schema["paths"]["/healthz"]["get"].is_object()
         && schema["paths"]["/local/provider-settings"]["get"].is_object()
-        && schema["paths"]["/local/colab-watchdog"]["get"].is_object()
+        && schema["paths"]["/v1/agent/sessions"]["get"].is_object()
 }
 
 fn entry_assets(page: &str) -> Option<Vec<String>> {
@@ -792,22 +788,6 @@ pub(crate) fn start(
     outcome
 }
 
-pub(crate) fn watchdog(client: &Client) -> String {
-    let Some(result) = json(client, "/local/colab-watchdog") else {
-        return "Colab 看门狗 · 查询失败".to_string();
-    };
-    match (result["alive"].as_bool(), result["remaining_s"].as_u64()) {
-        (Some(true), Some(seconds)) => format!(
-            "Colab 看门狗 · 运行中，剩余 {} 分 {} 秒",
-            seconds / 60,
-            seconds % 60
-        ),
-        (Some(true), None) => "Colab 看门狗 · 运行中".to_string(),
-        (Some(false), _) => "Colab 看门狗 · 未运行".to_string(),
-        _ => "Colab 看门狗 · 状态未知".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -989,7 +969,7 @@ mod tests {
             "paths": {
                 "/healthz": {"get": {}},
                 "/local/provider-settings": {"get": {}},
-                "/local/colab-watchdog": {"get": {}}
+                "/v1/agent/sessions": {"get": {}}
             }
         })));
     }
@@ -1026,7 +1006,7 @@ mod tests {
                         "/openapi.json" => (
                             "200 OK",
                             "application/json",
-                            r#"{"info":{"title":"Prism"},"paths":{"/healthz":{"get":{}},"/local/provider-settings":{"get":{}},"/local/colab-watchdog":{"get":{}}}}"#.to_string(),
+                            r#"{"info":{"title":"Prism"},"paths":{"/healthz":{"get":{}},"/local/provider-settings":{"get":{}},"/v1/agent/sessions":{"get":{}}}}"#.to_string(),
                         ),
                         "/dashboard" => (status.as_str(), "text/html", dash.clone()),
                         "/" => (

@@ -162,8 +162,6 @@ def test_gateway_writes_only_to_data_and_keeps_legacy_env(split_paths):
     env.update(
         PRISM_APP_DIR=str(app),
         PRISM_DATA_DIR=str(data),
-        COLAB_CLI_PATH="",
-        STUDIO_SHARE_SCRIPT_PATH="",
     )
     script = r"""
 import os, sys

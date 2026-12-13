@@ -11,7 +11,6 @@ Prism 的 OpenAI 兼容网关和本地控制台。
 
 from __future__ import annotations
 
-import atexit
 import base64
 from contextlib import asynccontextmanager
 from difflib import get_close_matches
@@ -85,16 +84,12 @@ from proxy_access import (
 )
 from provider_control import (
     MAX_FALLBACK_SWITCHES,
-    ColabRuntime,
     ProviderStateError,
     ProviderSwitches,
-    StudioShareRuntime,
     UpstreamStreamError,
     configured_backup_key_count,
     backup_key_names,
     chat_attempts,
-    colab_health,
-    configured_script,
     fallback_models,
     fallback_reason,
     is_vertex_provider as _vertex_provider,
@@ -414,8 +409,6 @@ async def _lifespan(_app: FastAPI):
         yield
     finally:
         await pi_runtime.shutdown_mcp()
-        await run_in_threadpool(STUDIO_SHARE.shutdown)
-        await run_in_threadpool(COLAB_RUNTIME.shutdown)
 
 
 def _omit_search_query(record: logging.LogRecord) -> bool:
@@ -439,22 +432,6 @@ if (WEB_ROOT / "dist" / "assets").is_dir():
     )
 PROVIDER_SWITCHES = ProviderSwitches(app_paths.provider_switches_file())
 
-
-def _bundled_colab_script(variable: str, filename: str) -> Path | None:
-    value = os.getenv(variable)
-    return configured_script(
-        f"colab/{filename}" if value is None else value, WEB_ROOT.parent
-    )
-
-
-COLAB_RUNTIME = ColabRuntime(
-    _bundled_colab_script("COLAB_CLI_PATH", "qwen_image_cli.py")
-)
-STUDIO_SHARE = StudioShareRuntime(
-    _bundled_colab_script("STUDIO_SHARE_SCRIPT_PATH", "share_studio.py")
-)
-atexit.register(STUDIO_SHARE.shutdown)
-atexit.register(COLAB_RUNTIME.shutdown)
 _CORS_ORIGINS = os.getenv("CORS_ORIGINS", "")
 
 
@@ -3079,7 +3056,6 @@ async def pi_compact(session_id: uuid.UUID, body: PiCompactRequest, request: Req
 
 @app.get("/chat", response_class=HTMLResponse)
 @app.get("/dashboard", response_class=HTMLResponse)
-@app.get("/studio", response_class=HTMLResponse)
 @app.get("/model-settings", response_class=HTMLResponse)
 @app.get("/settings", response_class=HTMLResponse)
 def console_page(request: Request):
@@ -3092,8 +3068,8 @@ def console_page(request: Request):
     index = WEB_ROOT / "dist" / "index.html"
     if index.is_file():
         return FileResponse(index, media_type="text/html", headers=headers)
-    if request.url.path in ("/studio", "/chat"):
-        title = "AI 对话" if request.url.path == "/chat" else "生图工作台"
+    if request.url.path == "/chat":
+        title = "AI 对话"
         return HTMLResponse(
             f"<!doctype html><meta charset=utf-8><title>{title}</title>"
             "<p>请先在项目目录执行 npm --prefix frontend ci 和 npm run build，"
@@ -3125,14 +3101,8 @@ def _provider_availability(name: str, cfg: dict) -> dict:
     has_backup = supports_backups and any(
         compat._env_value(variable) for variable in backup_key_names(cfg)
     )
-    requires_key = (
-        name != "colab-image"
-        and cfg.get("custom") is not True
-        and bool(
-            key_env
-            or cfg.get("api_key")
-            or (supports_backups and backup_key_names(cfg))
-        )
+    requires_key = cfg.get("custom") is not True and bool(
+        key_env or cfg.get("api_key") or (supports_backups and backup_key_names(cfg))
     )
     return {
         "configured": bool((cfg.get("base_url") or "").strip())
@@ -3223,7 +3193,6 @@ def provider_settings(request: Request):
                     )
                 },
             },
-            "colab_stop_available": COLAB_RUNTIME.available(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -3729,189 +3698,6 @@ def set_model_price(req: ModelPriceSettings, request: Request):
     return {"model": req.model}
 
 
-@app.get("/local/colab-health")
-def local_colab_health(request: Request):
-    if not _can_manage_providers(request):
-        return _err("服务检查仅限本机访问", 403)
-    return JSONResponse(
-        COLAB_RUNTIME.health(colab_health()), headers={"Cache-Control": "no-store"}
-    )
-
-
-def _watchdog_error(message: str, status: int) -> JSONResponse:
-    response = _err(message, status)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-def _watchdog_response(operation, *args) -> JSONResponse:
-    try:
-        status = operation(*args)
-    except FileNotFoundError:
-        return _watchdog_error(
-            "看门狗不可用，请检查 Windows 上的 COLAB_CLI_PATH 配置", 503
-        )
-    except subprocess.TimeoutExpired:
-        return _watchdog_error("Colab 看门狗操作超时，请刷新状态确认结果", 504)
-    except (OSError, RuntimeError, ValueError):
-        return _watchdog_error("Colab CLI 无法完成看门狗操作", 502)
-
-    result = {**status, "agent_guardrail_locked": True}
-    total = status.get("vram_total_mib")
-    if type(total) is int and total > 0:
-        used = status.get("vram_used_mib")
-        usable = total * 97 // 100
-        used = used if type(used) is int and 0 <= used <= total else None
-        result["vram_budget"] = {
-            "total_mib": total,
-            "usable_mib": usable,
-            "reserved_mib": total - usable,
-            "used_mib": used,
-            "headroom_mib": max(0, usable - used) if used is not None else None,
-            "fits": used <= usable if used is not None else None,
-            "driver_mib": None,
-            "fixed_mib": None,
-            "weights_mib": None,
-            "kv_cache_mib": None,
-            "kv_dtype": None,
-        }
-    return JSONResponse(result, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/local/colab-watchdog")
-def local_colab_watchdog(request: Request):
-    if not _can_manage_providers(request):
-        return _watchdog_error("看门狗状态仅限本机访问", 403)
-    return _watchdog_response(COLAB_RUNTIME.watchdog_status)
-
-
-@app.post("/local/colab-watchdog/extend")
-async def local_colab_watchdog_extend(request: Request):
-    if rejected := _local_management_access(request):
-        return rejected
-
-    try:
-        raw = bytearray()
-        async for chunk in request.stream():
-            if len(raw) + len(chunk) > 1024:
-                return _watchdog_error("续期请求体过大", 400)
-            raw.extend(chunk)
-        body = json.loads(raw) if raw else {}
-    except (ValueError, UnicodeError):
-        return _watchdog_error("续期参数必须为 JSON 对象", 400)
-
-    if not isinstance(body, dict) or body.keys() - {"minutes"}:
-        return _watchdog_error("续期请求只接受 minutes 字段", 400)
-    minutes = body.get("minutes", 30)
-    if type(minutes) is not int or not 1 <= minutes <= 60:
-        return _watchdog_error("minutes 必须是 1 到 60 之间的整数", 400)
-    return await run_in_threadpool(
-        _watchdog_response, COLAB_RUNTIME.watchdog_extend, minutes
-    )
-
-
-@app.post("/local/colab-start")
-def local_colab_start(request: Request):
-    if rejected := _local_management_access(request):
-        return rejected
-    status, state = COLAB_RUNTIME.start()
-    code = {
-        "accepted": 202,
-        "ready": 200,
-        "busy": 409,
-        "unavailable": 503,
-        "failed": 500,
-    }
-    return JSONResponse(
-        state, status_code=code[status], headers={"Cache-Control": "no-store"}
-    )
-
-
-@app.get("/local/colab-logs")
-def local_colab_logs(request: Request):
-    if not _can_manage_providers(request):
-        return _err("运行时日志仅限本机访问", 403)
-    try:
-        logs = COLAB_RUNTIME.logs()
-    except FileNotFoundError:
-        return _err("未找到本机 Colab CLI", 503)
-    except subprocess.TimeoutExpired:
-        return _err("Colab 日志读取超时", 504)
-    except (OSError, RuntimeError):
-        return _err("Colab CLI 无法读取日志", 502)
-    return JSONResponse({"logs": logs}, headers={"Cache-Control": "no-store"})
-
-
-@app.get("/local/colab-usage")
-def local_colab_usage(request: Request):
-    if not _can_manage_providers(request):
-        return _err("点数查询仅限本机访问", 403)
-    try:
-        data = COLAB_RUNTIME.usage()
-    except FileNotFoundError:
-        return _err("未找到本机 Colab CLI", 503)
-    except subprocess.TimeoutExpired:
-        return _err("Colab 点数查询超时", 504)
-    except (OSError, RuntimeError, ValueError):
-        return _err("Colab CLI 无法查询点数", 502)
-    return JSONResponse(data, headers={"Cache-Control": "no-store"})
-
-
-@app.post("/local/colab-stop")
-def local_colab_stop(request: Request):
-    if rejected := _local_management_access(request):
-        return rejected
-    status = COLAB_RUNTIME.stop()
-    if status == "stopped":
-        return {"status": status}
-    code, message = {
-        "unavailable": (
-            503,
-            "Colab 启停不可用，请检查 Windows 上的 COLAB_CLI_PATH 配置",
-        ),
-        "busy": (409, "正在释放运行时，请等待上一个操作完成"),
-        "timeout": (504, "CLI 执行超时，运行时状态未知，请到 Colab 侧确认"),
-        "failed": (502, "CLI 未确认释放运行时，请在终端运行 stop 查看原因"),
-    }[status]
-    return _err(message, code)
-
-
-@app.get("/local/studio-share")
-def local_studio_share_status(request: Request):
-    if not _can_manage_providers(request):
-        return _err("临时分享状态仅限本机访问", 403)
-    return JSONResponse(STUDIO_SHARE.status(), headers={"Cache-Control": "no-store"})
-
-
-@app.post("/local/studio-share/start")
-async def local_studio_share_start(request: Request):
-    if rejected := _local_management_access(request):
-        return rejected
-    max_images = 20
-    try:
-        body = await request.json()
-        if isinstance(body, dict) and isinstance(body.get("max_images"), int):
-            max_images = body["max_images"]
-    except Exception:
-        pass
-    upstream_port = request.url.port or 4000
-    status, state = await run_in_threadpool(
-        STUDIO_SHARE.start, upstream_port, max_images, GATEWAY_SETTINGS.current_key()
-    )
-    code = {"running": 200, "unavailable": 503, "failed": 502, "stopped": 409}.get(
-        status, 500
-    )
-    return JSONResponse(state, status_code=code, headers={"Cache-Control": "no-store"})
-
-
-@app.post("/local/studio-share/stop")
-async def local_studio_share_stop(request: Request):
-    if rejected := _local_management_access(request):
-        return rejected
-    state = await run_in_threadpool(STUDIO_SHARE.stop)
-    return JSONResponse(state, headers={"Cache-Control": "no-store"})
-
-
 @app.post("/v1/images/generations")
 def images_generations(req: ImageGenerationRequest):
     if not req.prompt.strip() or not req.model.strip():
@@ -3951,18 +3737,6 @@ def images_generations(req: ImageGenerationRequest):
     observation.finish(
         ok, "" if ok else f"upstream_error:HTTP {status}", status_code=status
     )
-    if provider == "colab-image" and ok:
-        images = data.get("data")
-        if isinstance(images, list) and any(
-            isinstance(value, str) and value
-            for image in images
-            if isinstance(image, dict)
-            for value in (image.get("b64_json"), image.get("url"))
-        ):
-            try:
-                COLAB_RUNTIME.touch_heartbeat()
-            except (OSError, RuntimeError):
-                log.debug("无法调度 Colab 心跳。")
     return response
 
 

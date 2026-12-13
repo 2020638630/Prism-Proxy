@@ -8,87 +8,12 @@ export function desktopRuntime() {
   return runtime.__TAURI_INTERNALS__ ? runtime.__TAURI__ : undefined
 }
 
-export type Phase = 'idle' | 'starting' | 'tunneling' | 'loading_model' | 'ready' | 'stopping' | 'error'
-
-export interface Health {
-  status?: string
-  phase: Phase
-  tunnel_running: boolean
-  gpu: string | null
-  model: string
-  started_at: string | null
-  last_error: string | null
-  colab_control_available: boolean
-}
-
-export interface WatchdogVramBudget {
-  total_mib: number
-  usable_mib: number
-  reserved_mib: number
-  used_mib: number | null
-  headroom_mib: number | null
-  fits: boolean | null
-  driver_mib: number | null
-  fixed_mib: number | null
-  weights_mib: number | null
-  kv_cache_mib: number | null
-  kv_dtype: string | null
-}
-
-export interface WatchdogStatus {
-  alive: boolean
-  pid?: number | null
-  deadline_epoch?: number | null
-  remaining_s?: number | null
-  idle_timeout_s?: number | null
-  idle_elapsed_s?: number | null
-  idle_remaining_s?: number | null
-  grace_s?: number | null
-  in_grace?: boolean | null
-  gpu_util_pct?: number | null
-  gpu_name?: string | null
-  vram_total_mib?: number | null
-  vram_used_mib?: number | null
-  cuda_ok?: boolean | null
-  runtime_addr_resolved?: boolean | null
-  agent_guardrail_locked?: boolean
-  vram_budget?: WatchdogVramBudget
-}
-
-export const phaseLabels: Record<Phase, string> = {
-  idle: '未启动',
-  starting: '正在申请 GPU…',
-  tunneling: '建立隧道…',
-  loading_model: '模型加载中…',
-  ready: 'Colab GPU 就绪',
-  stopping: '正在释放 GPU…',
-  error: '异常',
-}
-
-export const isWorking = (phase?: Phase) =>
-  phase === 'starting' || phase === 'tunneling' || phase === 'loading_model' || phase === 'stopping'
-
-export function phaseTone(health?: Health) {
-  if (health?.phase === 'ready') return health.status === 'ok' ? 'good' : 'warn'
-  if (health?.phase === 'error') return 'bad'
-  return isWorking(health?.phase) ? 'warn' : ''
-}
-
-export function phaseLabel(health?: Health) {
-  if (!health) return '检查中…'
-  if (health.phase === 'ready') {
-    if (health.status && health.status !== 'ok') return '服务暂不可达'
-    return (health.gpu || 'Colab GPU') + ' 就绪'
-  }
-  return phaseLabels[health.phase]
-}
-
 export function modelColor(modelId: string): string {
   const id = modelId.toLowerCase()
   if (id.includes('gemini') || id.includes('vertex') || id.includes('aistudio')) return 'var(--model-gemini)'
   if (id.includes('claude')) return 'var(--model-claude)'
   if (id.includes('gpt') || id.includes('o1') || id.includes('o3') || id.includes('o4') || id.includes('openai')) return 'var(--model-openai)'
-  if (id.includes('qwen') || id.includes('colab')) return 'var(--model-colab)'
+  if (id.includes('qwen')) return 'var(--model-qwen)'
   return 'var(--model-ollama)'
 }
 

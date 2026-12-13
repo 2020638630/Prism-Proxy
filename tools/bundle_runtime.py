@@ -519,8 +519,6 @@ def smoke_test(bundle: Path, entries: list[str], scratch: Path, target: str) -> 
         PRISM_APP_DIR=str(app),
         PRISM_DATA_DIR=str(data),
         PROXY_HOST="127.0.0.1",
-        COLAB_CLI_PATH="",
-        STUDIO_SHARE_SCRIPT_PATH="",
         PREFLIGHT="0",
     )
     imports = (

@@ -39,16 +39,20 @@
 
 ## 生图服务
 
-默认的 `colab-image` 通道将请求转给本机 `127.0.0.1:8000` 的 OpenAI 兼容服务。可以接自己的本机服务，也可以用 SSH 转发 Colab 生图服务。若上游启用了鉴权，配置 `COLAB_IMAGE_API_KEY`。
+默认配置不包含生图通道。若要使用已有的 OpenAI 兼容生图服务，可在用户数据目录的 `providers.json` 顶层增加如下条目，将地址与模型 ID 换成服务提供的实际值。需要鉴权时，在 `api_key_env` 中填写密钥环境变量名。
 
-Windows 上默认使用随 Prism 提供的 `colab/qwen_image_cli.py` 与 `colab/share_studio.py`。可用 `COLAB_CLI_PATH` 和 `STUDIO_SHARE_SCRIPT_PATH` 覆盖路径，相对路径以 Prism 项目目录为基准。环境变量显式留空时禁用对应功能，仍可直连本地生图服务。路径配置在重启 Prism 后生效。临时分享由用户手动开启，需自行安装 `cloudflared` 并将它加入 PATH。
+~~~json
+{
+  "local-image": {
+    "base_url": "http://127.0.0.1:8000/v1",
+    "api_key_env": "",
+    "models": ["example-image"],
+    "image_generation": true
+  }
+}
+~~~
 
-Colab 控制需要 WSL2 内通过 pip 或 uv 安装、已授权的官方 `google-colab-cli`。可设 `COLAB_WSL_DISTRO`（默认 `Ubuntu-22.04`）和 `COLAB_BIN`（默认 `/root/.local/bin/colab`）。如需指定 SSH 私钥，可将 `COLAB_SSH_KEY` 设为 WSL 内的路径，留空使用 OpenSSH 的默认密钥查找。只有显式启动会申请新运行时。
-
-Prism 将工作台操作限定为 `qwen-img` 会话。远端看门狗默认在启动 2 小时后释放运行时，提前 5 分钟预警。心跳超出 30 分钟且所有 GPU 的利用率均低于 5% 时也会释放。确认 Colab 成功返回图像后，Prism 才会在后台发送心跳，每个代理进程至少间隔 60 秒。绝对截止、空闲释放和续期后的 6 小时剩余时长上限在远端执行。停机后 Prism 会再次查询原运行时，确认它已释放。
-
-- `GET /local/colab-watchdog` 返回看门狗、GPU 与显存状态。显存预算以总显存的 97% 为上限，由已观测用量计算剩余值。当前生图 CLI 只报告总量和已用量，驱动、权重与 KV 缓存等模型分项为 `null`。
-- `POST /local/colab-watchdog/extend` 只接受本机同源请求，`minutes` 默认为 30，允许 1 到 60 的整数。响应不缓存，Prism 没有提供禁用看门狗或解除续期上限的接口。
+通过 `POST /v1/images/generations` 调用。上游服务的启动、停机与资源释放由服务提供方或使用者负责。升级保留已有配置文件，未修改的旧版生图预设不再加载。继续使用旧服务时，请将该条目改为独立的通道名，并同步更改客户端的模型前缀。
 
 ## 用量与限额
 
@@ -119,13 +123,12 @@ git check-ignore .env data/ logs/ Temp/ docs/ .venv/ web/dist/
 
 独立安装版从安装目录的 `runtime/` 启动 Python，`app/` 提供只读程序和模板。用户状态保存在 Tauri 应用数据目录，默认是 `%APPDATA%\io.prismproxy.desktop`，包括 `.env`、模型配置、会话、账本和 `logs/proxy.log`。引导页的「打开日志目录」使用同一数据目录。桌面托管固定监听 `127.0.0.1:4000`，其他监听配置继续通过 Web 网关直跑使用。
 
-就绪检查会访问 `/healthz`、`/openapi.json`、`/dashboard` 及其同源 JS 和 CSS 入口。缺少 WebView2 时，NSIS 使用在线安装引导。Colab 本地可连接已启动的隧道。使用本机脚本管理 Colab 时，需在用户可写目录单独配置 `COLAB_CLI_PATH` 和 `STUDIO_SHARE_SCRIPT_PATH`。
+就绪检查会访问 `/healthz`、`/openapi.json`、`/dashboard` 及其同源 JS 和 CSS 入口。缺少 WebView2 时，NSIS 使用在线安装引导。
 
 ### 窗口与托盘操作
 
 - 关闭窗口或按 Alt+F4 会收起到托盘，托盘图标可重新打开。窗口尺寸、位置和最大化状态随应用保存。
 - 「重启托管网关」和「退出 Prism」只清理本桌面壳创建的进程树。退出先请求 Python 正常收尾，超过 6 秒后清理剩余进程。外部实例继续运行。
-- 「Colab 看门狗」点击后读取当前状态，下一次打开托盘菜单可见结果。启动或释放 Colab 算力仍在控制台进行。
 - 桌面主窗口只导航到固定的本地控制台页面，窗口能力只授予 `127.0.0.1:4000` 的主 WebView。如需打开外部链接，请复制链接到系统浏览器。
 
 ### 从 1.1.0 升级
