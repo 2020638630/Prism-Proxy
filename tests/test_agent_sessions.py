@@ -537,3 +537,46 @@ def test_search_does_not_follow_session_file_links(tmp_path):
     except OSError:
         pytest.skip("Symbolic links require host privileges")
     assert store.search("hidden-search-fixture")["sessions"] == []
+
+
+def test_partial_tool_history_joins_decisions_by_batch_and_call_id(tmp_path):
+    store = AgentSessionStore(tmp_path)
+    session = uuid4()
+    store.start(session, model="fixture")
+    store.append_messages(session, [{"role": "user", "content": "test"}])
+
+    def output(identifier, content):
+        return {
+            "role": "tool",
+            "name": "write",
+            "tool_call_id": identifier,
+            "content": content,
+        }
+
+    store.append_messages(
+        session,
+        [
+            output("a", "first"),
+            output("b", "second"),
+            output("c", "本轮已取消，未收到工具结果。"),
+        ],
+        ui={
+            "tools": [{"name": "write", "call_id": "a", "status": "ok"}],
+            "edit_results": [
+                {"id": "2", "call_id": "b", "status": "expired"},
+                {"id": "1", "call_id": "a", "status": "applied"},
+            ],
+        },
+    )
+    store.append_messages(
+        session,
+        [output("b", "done")],
+        ui={"tools": [{"name": "write", "call_id": "b", "status": "ok"}]},
+    )
+    turn = AgentSessionStore(tmp_path).get(session)["turns"][0]
+    assert [(t["call_id"], t["status"]) for t in turn["tools"]] == [
+        ("a", "ok"),
+        ("b", "error"),
+        ("c", "error"),
+        ("b", "ok"),
+    ]

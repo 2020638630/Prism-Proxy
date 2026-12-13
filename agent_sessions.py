@@ -202,6 +202,17 @@ def _turns(records):
             model = record["meta"].get("model", model)
         ui = record.get("ui", {})
         messages = _message_records(record)
+        # A provider can reuse call IDs across batches. Only join within this row.
+        tools = {
+            tool.get("call_id"): tool
+            for tool in ui.get("tools", [])
+            if tool.get("call_id")
+        }
+        decisions = {
+            item["call_id"]: item
+            for item in ui.get("edit_results", [])
+            if item.get("call_id")
+        }
         for message in messages:
             role = message["role"]
             content = _text(message.get("content"))
@@ -290,23 +301,44 @@ def _turns(records):
                     "thinking"
                 ):
                     turns[-1]["thinking"] += message["reasoning_content"]
-            elif turns and role == "tool" and not ui.get("tools"):
+            elif turns and role == "tool":
                 call_id = message.get("tool_call_id")
-                turns[-1]["tools"].append(
-                    {
+                tool = tools.pop(call_id, None)
+                if tool is None:
+                    # Older interrupted batches may have only the tool message.
+                    tool = {
                         "name": message.get("name") or calls.get(call_id, "tool"),
-                        "status": "ok",
+                        "status": (
+                            "error"
+                            if content
+                            in (
+                                "本轮已取消，未收到工具结果。",
+                                "审批等待超时，请重新发起操作。",
+                            )
+                            else "ok"
+                        ),
                         "call_id": call_id,
                         "preview": content,
                     }
-                )
+                status = decisions.get(call_id, {}).get("status")
+                if status in ("expired", "failed", "cancelled", "rejected"):
+                    tool = {
+                        **tool,
+                        "status": "rejected" if status == "rejected" else "error",
+                    }
+                turns[-1]["tools"].append(tool)
         if not messages or not turns:
             continue
         current = turns[-1]
         current["thinking"] += ui.get("thinking", "")
         if "attachments" in ui:
             current["attachments"] = ui["attachments"]
-        for kind in ("tools", "edits", "edit_results", "auto_edits"):
+        current["tools"].extend(
+            tool
+            for tool in ui.get("tools", [])
+            if not tool.get("call_id") or tool.get("call_id") in tools
+        )
+        for kind in ("edits", "edit_results", "auto_edits"):
             current[kind].extend(ui.get(kind, []))
     for turn in turns:
         for item in turn["auto_edits"]:

@@ -500,6 +500,10 @@ async def _approval_events(
     finally:
         if pending.result is None:
             pending.finish("failed", "对话已断开，审批已取消。")
+            result.set("error", pending.result["message"])
+        # Cancellation can close the generator before pi_edit_result is emitted.
+        if result.decision is None:
+            result.decision = {"id": identifier, **pending.result}
         try:
             if policy is Policy.ASK_FILE:
                 # Keep the closed record visible until the legacy fallback in
@@ -806,6 +810,27 @@ def _tool_message(call, result):
     return {"role": "tool", "tool_call_id": call["id"], "content": result.content}
 
 
+def _tool_event(call, result, started):
+    event = {
+        "name": call["function"]["name"],
+        "call_id": call["id"],
+        "status": result.status,
+        "elapsed_ms": (
+            round((monotonic() - started) * 1000) if started is not None else 0
+        ),
+        "preview": result.content[:2000],
+    }
+    if result.path is not None:
+        event["path"] = result.path
+    if result.command is not None:
+        event["command"] = result.command
+    if result.timed_out is not None:
+        event.update(returncode=result.returncode, timed_out=result.timed_out)
+    if result.status != "ok":
+        event["reason"] = result.content[:350]
+    return event
+
+
 async def _tool_round(
     workspace,
     session,
@@ -827,24 +852,16 @@ async def _tool_round(
             ) as frames:
                 async for frame in frames:
                     yield frame
-            event = {
-                "name": call["function"]["name"],
-                "call_id": call["id"],
-                "status": result.status,
-                "elapsed_ms": round((monotonic() - started) * 1000),
-                "preview": result.content[:2000],
-            }
-            if result.path is not None:
-                event["path"] = result.path
-            if result.command is not None:
-                event["command"] = result.command
-            if result.timed_out is not None:
-                event.update(returncode=result.returncode, timed_out=result.timed_out)
-            if result.status != "ok":
-                event["reason"] = result.content[:350]
+            event = _tool_event(call, result, started)
             events.append(event)
             yield {"pi_tool": event["name"], **event}
     finally:
+        # Include the interrupted call and all unstarted siblings in the audit row.
+        completed = len(events)
+        for i in range(completed, len(calls)):
+            events.append(
+                _tool_event(calls[i], results[i], started if i == completed else None)
+            )
         batch = [
             answer,
             *(_tool_message(call, result) for call, result in zip(calls, results)),
@@ -875,10 +892,14 @@ async def _tool_round(
                             "thinking": answer.get("reasoning_content", ""),
                             "tools": events,
                             "edits": [
-                                result.proposal for result in results if result.proposal
+                                {**result.proposal, "call_id": call["id"]}
+                                for call, result in zip(calls, results)
+                                if result.proposal
                             ],
                             "edit_results": [
-                                result.decision for result in results if result.decision
+                                {**result.decision, "call_id": call["id"]}
+                                for call, result in zip(calls, results)
+                                if result.decision
                             ],
                             "auto_edits": [
                                 result.auto_edit

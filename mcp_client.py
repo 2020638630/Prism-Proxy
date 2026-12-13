@@ -462,6 +462,10 @@ async def _connection(server, workspace, *, probe_identity=None):
             await _stop(process)
 
 
+def _reject_constant(value: str):
+    raise ValueError("MCP 消息包含非标准 JSON 数值。")
+
+
 class _Rpc:
     def __init__(self, process):
         self.process = process
@@ -497,7 +501,9 @@ class _Rpc:
             raw = bytes(self.pending[:newline])
             del self.pending[: newline + 1]
             try:
-                message = json.loads(raw.decode("utf-8"))
+                message = json.loads(
+                    raw.decode("utf-8"), parse_constant=_reject_constant
+                )
             except RecursionError as exc:
                 raise ValueError("MCP 消息嵌套过深。") from exc
             if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":

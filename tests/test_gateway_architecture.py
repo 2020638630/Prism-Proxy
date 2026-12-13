@@ -57,3 +57,83 @@ def test_sse_wire_format_and_generator_cleanup(close_after_heartbeat):
         assert closed == [True]
 
     anyio.run(run)
+
+
+def test_fixed_contract():
+    schema = gateway.app.openapi()
+    paths = schema["paths"]
+    expected = {
+        "/": "get",
+        "/chat": "get",
+        "/dashboard": "get",
+        "/healthz": "get",
+        "/local/budget-settings": "get put",
+        "/local/gateway-settings": "get",
+        "/local/gateway-settings/default-model": "put",
+        "/local/gateway-settings/proxy-key": "delete put",
+        "/local/mcp-servers": "get",
+        "/local/mcp-servers/{name}": "delete put",
+        "/local/mcp-servers/{name}/{action}": "post",
+        "/local/model-prices": "get put",
+        "/local/pi-workspace": "get",
+        "/local/pi-workspace/browse": "get",
+        "/local/provider-settings": "get",
+        "/local/provider-settings/custom": "post",
+        "/local/provider-settings/custom/{name}": "delete put",
+        "/local/provider-settings/{name}": "put",
+        "/local/provider-settings/{name}/fetch-models": "post",
+        "/local/provider-settings/{name}/key": "delete put",
+        "/local/provider-settings/{name}/models": "put",
+        "/model-settings": "get",
+        "/settings": "get",
+        "/stats": "get",
+        "/v1/agent/approvals/{identifier}": "post",
+        "/v1/agent/changes/{identifier}": "post",
+        "/v1/agent/chat": "post",
+        "/v1/agent/plans": "post",
+        "/v1/agent/plans/{plan_id}": "get",
+        "/v1/agent/plans/{plan_id}/cancel": "post",
+        "/v1/agent/plans/{plan_id}/execute": "post",
+        "/v1/agent/plans/{plan_id}/revise": "post",
+        "/v1/agent/sessions": "get",
+        "/v1/agent/sessions/archived": "delete get",
+        "/v1/agent/sessions/archived/{session_id}": "delete",
+        "/v1/agent/sessions/archived/{session_id}/restore": "post",
+        "/v1/agent/sessions/search": "get",
+        "/v1/agent/sessions/{session_id}": "delete get patch",
+        "/v1/agent/sessions/{session_id}/compact": "post",
+        "/v1/agent/sessions/{session_id}/fork": "post",
+        "/v1/agent/sessions/{session_id}/turns/{turn_id}/rollback": "post",
+        "/v1/agent/undo/{undo_id}": "post",
+        "/v1/agent/workspace": "post",
+        "/v1/chat/completions": "post",
+        "/v1/images/generations": "post",
+        "/v1/messages": "post",
+        "/v1/models": "get",
+        "/v1/models/{model_id}": "get",
+        "/v1/tool-recovery/advice": "post",
+    }
+    assert {
+        path: " ".join(sorted(methods)) for path, methods in paths.items()
+    } == expected
+    for path, model in {
+        "/v1/agent/chat": "PiRequest",
+        "/v1/agent/plans/{plan_id}/execute": "Action",
+        "/v1/chat/completions": "ChatRequest",
+    }.items():
+        operation = paths[path]["post"]
+        body = operation["requestBody"]
+        assert body["required"] is True
+        assert (
+            body["content"]["application/json"]["schema"]["$ref"]
+            == f"#/components/schemas/{model}"
+        )
+        assert set(operation["responses"]) == {"200", "422"}
+    models = schema["components"]["schemas"]
+    assert set(models["PiRequest"]["required"]) == {"model", "session_id"}
+    assert set(models["Action"]["required"]) == {"session_id", "revision"}
+    assert models["Action"]["properties"]["revision"]["minimum"] == 1
+    assert (
+        models["PiRequest"]["properties"]["workspace_permission"]["default"]
+        == "read_only"
+    )

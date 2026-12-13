@@ -504,3 +504,103 @@ def test_executor_approval_survives_heartbeats(tmp_path, monkeypatch, approve):
     with store.turn(session):
         expected = "failed" if approve is None else "completed"
         assert store.plan(session, plan["plan_id"])["state"] == expected
+
+
+@pytest.mark.parametrize("outcome", ["disconnect", "timeout", "cancel"])
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("write", {"file_path": "sample.txt", "content": "sample"}),
+        (
+            "edit",
+            {"file_path": "sample.txt", "old_text": "before", "new_text": "after"},
+        ),
+        ("delete", {"file_path": "sample.txt"}),
+        ("run_command", {"command": "pytest -q"}),
+    ],
+)
+def test_asgi_approval_terminal_history(tmp_path, monkeypatch, outcome, name, args):
+    sample = tmp_path / "sample.txt"
+    if name in {"edit", "delete"}:
+        sample.write_text("before", encoding="utf8")
+    monkeypatch.setattr(pi_runtime.pi_recycle, "supported", lambda: True)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("unapproved operation")
+
+    monkeypatch.setattr(pi_runtime.pi_recycle, "recycle_file", unexpected)
+    monkeypatch.setattr(pi_runtime.agent_tools, "run_command", unexpected)
+    store = AgentSessionStore(tmp_path / "sessions")
+    body = create(tmp_path, workspace_permission="ask", reviewer_model=None)
+    monkeypatch.setattr(pi_runtime, "_approval_heartbeat", 0.01)
+    if outcome == "timeout":
+        monkeypatch.setattr(pi_runtime, "_approval_timeout", 0.15)
+    _gateway(
+        monkeypatch,
+        iter(
+            [
+                answer('{"steps":["write"]}'),
+                _call(name, "c1", args),
+            ]
+        ),
+        [],
+    )
+    plan = run(store, body)[-1]["pi_plan"]
+    session = str(body.session_id)
+    response = begin(
+        store,
+        orch.Action(session_id=body.session_id, revision=1),
+        "execute",
+        plan["plan_id"],
+    )
+
+    async def drive():
+        disconnect = anyio.Event()
+        beats = 0
+        proposal = None
+
+        async def receive():
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            nonlocal beats, proposal
+            frame = message.get("body", b"").decode()
+            if frame.startswith("data: {"):
+                event = json.loads(frame[6:])
+                if "pi_edit" in event:
+                    proposal = event["pi_edit"]
+            if frame.startswith(":"):
+                beats += 1
+                if beats == 2:
+                    if outcome == "disconnect":
+                        disconnect.set()
+                    elif outcome == "cancel":
+                        scope.cancel()
+
+        with anyio.fail_after(5), anyio.CancelScope() as scope:
+            await response(
+                {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send
+            )
+        if outcome != "timeout":
+            assert beats >= 2
+        assert proposal["id"] not in pi_runtime._active_approvals
+        with pytest.raises(ValueError):
+            await pi_runtime.decide_change(proposal["id"], session, True)
+        return proposal["id"]
+
+    identifier = anyio.run(drive)
+    if name in {"edit", "delete"}:
+        assert sample.read_text(encoding="utf8") == "before"
+    else:
+        assert not sample.exists()
+    with store.turn(session):
+        fresh = AgentSessionStore(store.root)
+        assert fresh.plan(session, plan["plan_id"])["state"] == "failed"
+        turn = fresh.get(session)["turns"][-1]
+    assert [(t["call_id"], t["status"]) for t in turn["tools"]] == [("c1", "error")]
+    assert turn["edits"][0]["call_id"] == "c1"
+    (decision,) = turn["edit_results"]
+    assert decision["id"] == identifier and decision["call_id"] == "c1"
+    assert decision["status"] == ("expired" if outcome == "timeout" else "failed")
+    assert decision["message"]

@@ -541,12 +541,14 @@ def test_mcp_approval_timeout_is_a_tool_result(monkeypatch, tmp_path, mcp_exampl
         ),
         requests,
     )
-    events = anyio.run(
-        _turn,
-        _request(str(uuid4()), "read_only"),
-        workspace,
-        AgentSessionStore(tmp_path / "sessions"),
-    )
+    request = _request(str(uuid4()), "read_only")
+    root = tmp_path / "sessions"
+    events = anyio.run(_turn, request, workspace, AgentSessionStore(root))
+    turn = AgentSessionStore(root).get(str(request.session_id))["turns"][0]
+    assert turn["tools"][0]["status"] == "error"
+    (decision,) = turn["edit_results"]
+    assert decision["call_id"] == turn["tools"][0]["call_id"] == "expired"
+    assert decision["status"] == "expired"
     assert any(
         event.get("pi_edit_result", {}).get("status") == "expired" for event in events
     )
@@ -710,3 +712,14 @@ def test_managed_registry_rejects_data_root_junction(
         assert list(outside.iterdir()) == []
     finally:
         alias.rmdir()
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+@pytest.mark.parametrize("field", ["default", "examples"])
+def test_nonfinite_rpc_rejects_entire_catalog(
+    monkeypatch, mcp_example, constant, field
+):
+    schema = {"type": "object", field: [float(constant)]}
+    _assert_rejected_batch(
+        monkeypatch, mcp_example, _raw_tool("invalid", inputSchema=schema)
+    )
